@@ -21,6 +21,9 @@
  *   - {"type":"chat","text":"..."}
  *
  *   - {"type":"ping","x":...,"y":...,"z":...,"dim":"O|N|E"}
+ *
+ *   - {"type":"formation","action":"...",...} (Legible Lift formation flying; relay adds playerName,
+ *     forwards the rest unchanged to the same party)
 
  */
 
@@ -255,6 +258,30 @@ wss.on("connection", (ws) => {
         ...(data.color != null ? { color: data.color } : {}),
 
       });
+
+      broadcastToParty(info.partyCode, ws, out);
+
+      return;
+
+    }
+
+
+
+    if (type === "formation") {
+
+      // Legible Lift formation flying. Forwarded like chat, unchanged except that the relay sets
+
+      // playerName (so nobody can speak for someone else). Only the mod reads the payload.
+
+      const text = raw.toString();
+
+      if (text.length > 4096) return;
+
+      const action = String(data.action ?? "").slice(0, 32);
+
+      if (!action) return;
+
+      const out = JSON.stringify({ ...data, type: "formation", action, playerName: info.playerName });
 
       broadcastToParty(info.partyCode, ws, out);
 
