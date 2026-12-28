@@ -27,7 +27,7 @@ const RALLY_PAUSE_MS = 2000;
 // Which part of the mod the things belong to that the mods share with each other. Others are only for whitelisted players.
 const SHARED = new Map(Object.entries({
 	where: 'friends', status: 'inventories', compare: 'chests', times: 'chests', wanted: 'chests', chests: 'chests',
-	kills: 'kills', totals: 'kills', said: 'log', emote: 'emotes', rally: 'rally', drawing: 'pings',
+	kills: 'kills', totals: 'kills', said: 'log', emote: 'emotes', rally: 'rally', drawing: 'pings', game: 'friends',
 }));
 // The parts for which the mod has to know who else has them.
 const LISTED = ['friends', 'pings', 'inventories', 'chests', 'kills', 'log', 'emotes'];

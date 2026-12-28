@@ -315,6 +315,7 @@ const EXAMPLES = {
 };
 const MORE_EXAMPLES = [
 	['pings', { type: 'share', data: { kind: 'drawing', drawing: { all: [] } } }],
+	['friends', { type: 'share', data: { kind: 'game', game: { do: 'hello' } } }],
 ];
 
 for (const real of [...Object.keys(EXAMPLES), 'map']) {
