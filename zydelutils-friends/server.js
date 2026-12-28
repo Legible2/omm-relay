@@ -27,10 +27,10 @@ const RALLY_PAUSE_MS = 2000;
 // Which part of the mod the things belong to that the mods share with each other. Others are only for whitelisted players.
 const SHARED = new Map(Object.entries({
 	where: 'friends', status: 'inventories', compare: 'chests', times: 'chests', wanted: 'chests', chests: 'chests',
-	kills: 'kills', said: 'log', emote: 'emotes', rally: 'rally',
+	kills: 'kills', totals: 'kills', said: 'log', emote: 'emotes', rally: 'rally', drawing: 'pings',
 }));
 // The parts for which the mod has to know who else has them.
-const LISTED = ['friends', 'inventories', 'chests', 'kills', 'log', 'emotes'];
+const LISTED = ['friends', 'pings', 'inventories', 'chests', 'kills', 'log', 'emotes'];
 
 function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang = require('./mojang.js') }) {
 	if (!matches(HASH, passwordHash)) {
@@ -286,8 +286,11 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			const part = SHARED.get(data.kind);
 			const shares = (someone) => part === undefined ? isAllowed(someone) : has(someone, part);
 			if (!shares(socket)) return;
+			// The leaderboard is only for the admin, who gives everyone their own numbers back.
+			const isBoss = (someone) => isAdmin(accounts.get(someone));
+			const mayGo = (other) => data.kind !== 'totals' || isBoss(socket) || isBoss(other);
 			for (const [other, member] of members) {
-				if (other !== socket && (to === undefined || member.name === to) && shares(other)) send(other, { type: 'share', from: sender.name, data });
+				if (other !== socket && (to === undefined || member.name === to) && shares(other) && mayGo(other)) send(other, { type: 'share', from: sender.name, data });
 			}
 		}
 	}

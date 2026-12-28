@@ -102,7 +102,7 @@ async function join(url, uuid, name, options) {
 	return friend;
 }
 
-const LISTED = ['friends', 'inventories', 'chests', 'kills', 'log', 'emotes'];
+const LISTED = ['friends', 'pings', 'inventories', 'chests', 'kills', 'log', 'emotes'];
 const friends = (...people) => ({ type: 'friends', friends: people.map(([uuid, name, parts = LISTED]) => ({ uuid, name, parts })) });
 const namesIn = (message) => message.friends.map((friend) => friend.name);
 
@@ -313,11 +313,14 @@ const EXAMPLES = {
 	emotes: { type: 'share', data: { kind: 'emote', emote: {} } },
 	rally: { type: 'share', data: { kind: 'rally', rally: PLACE } },
 };
+const MORE_EXAMPLES = [
+	['pings', { type: 'share', data: { kind: 'drawing', drawing: { all: [] } } }],
+];
 
 for (const real of [...Object.keys(EXAMPLES), 'map']) {
 	test(`someone with only "${real}" real gets and gives that and nothing else`, async (t) => {
 		const { everyone, alice, dave } = await withDave(t, { rally: 'off', [real]: 'real' });
-		for (const [part, example] of Object.entries(EXAMPLES)) {
+		for (const [part, example] of [...Object.entries(EXAMPLES), ...MORE_EXAMPLES]) {
 			alice.send(example);
 			const fromAlice = await heard(everyone);
 			assert.equal(fromAlice.bob.length, 1, part + ' to Bob');
@@ -334,6 +337,22 @@ for (const real of [...Object.keys(EXAMPLES), 'map']) {
 		assert.deepEqual(lists.dave.at(-1), parts ? friends([ALICE, 'Alice', parts], [BOB, 'Bob', parts]) : friends());
 	});
 }
+
+test('the numbers for the leaderboard only go to and from the admin', async (t) => {
+	const { url, everyone, alice, dave } = await withDave(t, { kills: 'real' });
+	const admin = await boss(url);
+	admin.send({ type: 'hello', uuid: BOSS });
+	await heard({ ...everyone, admin });
+	const totals = { type: 'share', data: { kind: 'totals', totals: {} } };
+	const whoHears = async (sender, message) => {
+		sender.send(message);
+		return Object.entries(await heard({ ...everyone, admin })).filter(([, inbox]) => inbox.some(({ data }) => data?.kind === 'totals')).map(([name]) => name);
+	};
+	assert.deepEqual(await whoHears(alice, totals), ['admin']);
+	assert.deepEqual(await whoHears(alice, { ...totals, to: 'Bob' }), []);
+	assert.deepEqual(await whoHears(dave, totals), ['admin']);
+	assert.deepEqual(await whoHears(admin, { ...totals, to: 'Bob' }), ['bob']);
+});
 
 test('everyone sees a rally, whitelisted or not, unless the admin switched it off', async (t) => {
 	const { url, everyone, alice, dave } = await withDave(t, { chat: 'real' });
