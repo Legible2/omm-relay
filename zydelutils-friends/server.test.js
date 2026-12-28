@@ -103,7 +103,8 @@ async function join(url, uuid, name, options) {
 }
 
 const LISTED = ['friends', 'pings', 'inventories', 'chests', 'kills', 'log', 'emotes'];
-const friends = (...people) => ({ type: 'friends', friends: people.map(([uuid, name, parts = LISTED]) => ({ uuid, name, parts })) });
+// Whitelisted players have all parts and the games, but not the leaderboard.
+const friends = (...people) => ({ type: 'friends', friends: people.map(([uuid, name, parts = LISTED, also = parts === LISTED ? ['games'] : []]) => ({ uuid, name, parts, also })) });
 const namesIn = (message) => message.friends.map((friend) => friend.name);
 
 async function aliceAndBob(t, options) {
@@ -275,6 +276,7 @@ test('shared data goes to everyone else, or only to the friend it names', async 
 
 const USUAL = {
 	friends: 'off', chat: 'off', pings: 'off', inventories: 'off', chests: 'off', kills: 'off', log: 'off', map: 'off', emotes: 'off', rally: 'real',
+	games: 'off', leaderboard: 'off',
 };
 const PLACE = { server: 'play.example.net', world: 'one', dimension: 'minecraft:overworld', x: 1, y: 2, z: -3, color: 0x55ccff };
 
@@ -312,15 +314,15 @@ const EXAMPLES = {
 	log: { type: 'share', data: { kind: 'said', said: [] } },
 	emotes: { type: 'share', data: { kind: 'emote', emote: {} } },
 	rally: { type: 'share', data: { kind: 'rally', rally: PLACE } },
+	games: { type: 'share', data: { kind: 'game', game: { do: 'hello' } } },
 };
 const MORE_EXAMPLES = [
 	['pings', { type: 'share', data: { kind: 'drawing', drawing: { all: [] } } }],
-	['friends', { type: 'share', data: { kind: 'game', game: { do: 'hello' } } }],
 ];
 
-for (const real of [...Object.keys(EXAMPLES), 'map']) {
+for (const real of [...Object.keys(EXAMPLES), 'map', 'leaderboard']) {
 	test(`someone with only "${real}" real gets and gives that and nothing else`, async (t) => {
-		const { everyone, alice, dave } = await withDave(t, { rally: 'off', [real]: 'real' });
+		const { everyone, alice, dave } = await withDave(t, { rally: 'off', games: 'off', [real]: 'real' });
 		for (const [part, example] of [...Object.entries(EXAMPLES), ...MORE_EXAMPLES]) {
 			alice.send(example);
 			const fromAlice = await heard(everyone);
@@ -333,11 +335,79 @@ for (const real of [...Object.keys(EXAMPLES), 'map']) {
 		}
 		alice.send({ type: 'hello', uuid: ALICE });
 		const lists = await heard(everyone);
-		const parts = LISTED.includes(real) ? [real] : null;
-		assert.deepEqual(lists.alice.at(-1), friends([BOB, 'Bob'], ...parts ? [[DAVE, 'Dave', parts]] : []));
-		assert.deepEqual(lists.dave.at(-1), parts ? friends([ALICE, 'Alice', parts], [BOB, 'Bob', parts]) : friends());
+		const common = LISTED.includes(real) ? [[real]] : real === 'games' ? [[], ['games']] : null;
+		assert.deepEqual(lists.alice.at(-1), friends([BOB, 'Bob'], ...common ? [[DAVE, 'Dave', ...common]] : []));
+		assert.deepEqual(lists.dave.at(-1), common ? friends([ALICE, 'Alice', ...common], [BOB, 'Bob', ...common]) : friends());
 	});
 }
+
+test('without a choice about the games they go with the friends, like up to version 1.9.0', async (t) => {
+	const { everyone, alice, dave } = await withDave(t, { friends: 'real' });
+	alice.send(EXAMPLES.games);
+	assert.equal((await heard(everyone)).dave.length, 1);
+	alice.send({ type: 'hello', uuid: ALICE });
+	assert.deepEqual((await heard(everyone)).dave.at(-1), friends([ALICE, 'Alice', ['friends'], ['games']], [BOB, 'Bob', ['friends'], ['games']]));
+	const url = await relay(t);
+	const faked = await login(url, DAVE, 'Dave', { list: signedList(PLAYERS, { guests: [{ id: DAVE, name: 'Dave', choices: { friends: 'fake' } }] }) });
+	assert.equal(faked.access.choices.games, 'fake');
+	dave.socket.close();
+});
+
+test('the admin switches the games off and the leaderboard on for whitelisted players', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const admin = await boss(url);
+	admin.socket.quiet = true;
+	admin.send({ type: 'hello', uuid: BOSS });
+	const all = { alice, bob, admin };
+	await heard(all);
+	alice.socket.quiet = bob.socket.quiet = false;
+	let version = Date.now() + 1000;
+	const choose = async (choices, players = PLAYERS) => {
+		admin.send({ type: 'list', list: { version: version++, players, guests: [{ id: BOB, name: 'Bob', choices }] } });
+		return heard(all);
+	};
+	const hear = async (sender, message, kind) => {
+		sender.send(message);
+		return Object.entries(await heard(all)).filter(([, inbox]) => inbox.some(({ data }) => data?.kind === kind)).map(([name]) => name);
+	};
+	const totals = { type: 'share', data: { kind: 'totals', totals: {} } };
+
+	const off = await choose({ games: 'off' });
+	assert.equal(off.bob[0].allowed, true);
+	assert.equal(off.bob[0].choices.games, 'off');
+	assert.equal(off.bob[0].choices.friends, 'real', 'the rest stays');
+	assert.equal(off.alice[0].choices.games, 'real', 'only for Bob');
+	assert.deepEqual(off.alice[1], friends([BOB, 'Bob', LISTED, []], [BOSS, 'Boss']));
+	assert.deepEqual(await hear(alice, EXAMPLES.games, 'game'), ['admin']);
+	assert.deepEqual(await hear(bob, EXAMPLES.games, 'game'), []);
+	assert.deepEqual(await hear(alice, EXAMPLES.friends, 'where'), ['bob', 'admin']);
+
+	const on = await choose({ games: 'real', leaderboard: 'real' });
+	assert.deepEqual([on.bob[0].choices.leaderboard, on.alice[0].choices.leaderboard], ['real', 'off']);
+	assert.deepEqual(on.admin.at(-1), friends([ALICE, 'Alice'], [BOB, 'Bob', LISTED, ['games', 'leaderboard']]), 'so the admin sends Bob the numbers');
+	assert.deepEqual(await hear(alice, EXAMPLES.games, 'game'), ['bob', 'admin']);
+	assert.deepEqual(await hear(alice, totals, 'totals'), ['bob', 'admin']);
+	assert.deepEqual(await hear(admin, totals, 'totals'), ['bob']);
+	assert.deepEqual(await hear(bob, { ...totals, to: 'Alice' }, 'totals'), []);
+	assert.deepEqual(await hear(admin, { ...totals, to: 'Alice' }, 'totals'), ['alice'], 'her own ones');
+
+	await choose({});
+	assert.deepEqual(await hear(alice, totals, 'totals'), ['admin']);
+	assert.deepEqual(await hear(alice, EXAMPLES.games, 'game'), ['bob', 'admin'], 'as usual again');
+	const chosen = await choose({ friends: 'off', kills: 'fake' });
+	assert.equal(chosen.bob[0].choices.friends, 'real', 'nothing else counts for whitelisted players');
+	assert.equal(chosen.bob[0].choices.kills, 'real');
+	assert.equal(chosen.bob[0].choices.games, 'real');
+});
+
+test('a relay that forgot the list still knows what whitelisted players get', async (t) => {
+	const url = await relay(t);
+	const list = signedList(PLAYERS, { guests: [{ id: BOB, name: 'Bob', choices: { games: 'off', leaderboard: 'real' } }] });
+	const alice = await login(url, ALICE, 'Alice', { list });
+	assert.deepEqual([alice.access.choices.games, alice.access.choices.leaderboard], ['real', 'off']);
+	const bob = await login(url, BOB, 'Bob');
+	assert.deepEqual([bob.access.allowed, bob.access.choices.games, bob.access.choices.leaderboard], [true, 'off', 'real']);
+});
 
 test('the numbers for the leaderboard only go to and from the admin', async (t) => {
 	const { url, everyone, alice, dave } = await withDave(t, { kills: 'real' });
@@ -404,7 +474,8 @@ test('what the admin chooses counts at once, and goes away when someone is white
 
 	const third = await choose(3, null, [...PLAYERS, { id: DAVE, name: 'Dave' }]);
 	assert.equal(third.dave[0].allowed, true);
-	assert.equal(third.dave[0].choices, undefined);
+	assert.deepEqual([...new Set(Object.values(third.dave[0].choices))], ['real', 'off']);
+	assert.equal(third.dave[0].choices.leaderboard, 'off');
 	assert.deepEqual(third.dave[1], friends([ALICE, 'Alice'], [BOB, 'Bob']));
 	const fourth = await choose(4, null);
 	assert.deepEqual(fourth.dave[0].choices, USUAL);

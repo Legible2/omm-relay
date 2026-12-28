@@ -5,8 +5,9 @@
 // "npm run hash" makes both again after a change.
 //
 // Knowing the password is not enough. Each player also proves which Minecraft account they have. The admin and the
-// players on the admin's list hear everything from each other. Anyone else hears only what the admin chose for them,
-// which is nothing but rallies if the admin chose nothing.
+// players on the admin's list hear everything from each other, except that the admin can switch the games off and the
+// leaderboard on for each of them. Anyone else hears only what the admin chose for them, which is nothing but rallies if
+// the admin chose nothing.
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
@@ -27,10 +28,14 @@ const RALLY_PAUSE_MS = 2000;
 // Which part of the mod the things belong to that the mods share with each other. Others are only for whitelisted players.
 const SHARED = new Map(Object.entries({
 	where: 'friends', status: 'inventories', compare: 'chests', times: 'chests', wanted: 'chests', chests: 'chests',
-	kills: 'kills', totals: 'kills', said: 'log', emote: 'emotes', rally: 'rally', drawing: 'pings', game: 'friends',
+	kills: 'kills', totals: 'kills', said: 'log', emote: 'emotes', rally: 'rally', drawing: 'pings', game: 'games',
 }));
 // The parts for which the mod has to know who else has them.
 const LISTED = ['friends', 'pings', 'inventories', 'chests', 'kills', 'log', 'emotes'];
+// The same, but told apart from the others, because versions before 1.10.0 can't read a list with these in it.
+const LISTED_LATER = ['games', 'leaderboard'];
+// What the admin can also choose for whitelisted players, and what they get if the admin chose nothing.
+const FOR_WHITELISTED = { games: 'real', leaderboard: 'off' };
 
 function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang = require('./mojang.js') }) {
 	if (!matches(HASH, passwordHash)) {
@@ -145,9 +150,12 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 
 	/** What someone gets of one part of the mod: 'real', 'fake' or 'off'. The mod makes up what is fake by itself. */
 	function choice(socket, part) {
-		if (isAllowed(socket)) return 'real';
-		const { id } = accounts.get(socket);
-		return list?.guests.find((guest) => guest.id === id)?.choices[part] ?? PARTS[part][0];
+		const account = accounts.get(socket);
+		if (isAdmin(account)) return 'real';
+		const chosen = list?.guests.find((guest) => guest.id === account.id)?.choices ?? {};
+		if (isAllowed(socket)) return part in FOR_WHITELISTED ? chosen[part] ?? FOR_WHITELISTED[part] : 'real';
+		if (part === 'games') return chosen.games ?? choice(socket, 'friends'); // up to version 1.9.0 they belonged together
+		return chosen[part] ?? PARTS[part][0];
 	}
 
 	function has(socket, part) {
@@ -167,7 +175,7 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		const allowed = mayBeAllowed(socket) ? null : isAllowed(socket);
 		const access = { type: 'access', allowed, admin: isAdmin(account) };
 		if (allowed && list) access.list = list;
-		if (allowed === false) access.choices = Object.fromEntries(Object.keys(PARTS).map((part) => [part, choice(socket, part)]));
+		if (allowed !== null) access.choices = Object.fromEntries(Object.keys(PARTS).map((part) => [part, choice(socket, part)]));
 		if (access.admin) access.waiting = waiting();
 		send(socket, access);
 	}
@@ -286,11 +294,11 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			const part = SHARED.get(data.kind);
 			const shares = (someone) => part === undefined ? isAllowed(someone) : has(someone, part);
 			if (!shares(socket)) return;
-			// The leaderboard is only for the admin, who gives everyone their own numbers back.
-			const isBoss = (someone) => isAdmin(accounts.get(someone));
-			const mayGo = (other) => data.kind !== 'totals' || isBoss(socket) || isBoss(other);
+			// The numbers of the leaderboard go to whoever may see it. The admin also gives everyone their own ones back.
+			const mayGet = data.kind !== 'totals' ? shares
+				: (other) => has(other, 'leaderboard') || to !== undefined && isAdmin(accounts.get(socket)) && shares(other);
 			for (const [other, member] of members) {
-				if (other !== socket && (to === undefined || member.name === to) && shares(other) && mayGo(other)) send(other, { type: 'share', from: sender.name, data });
+				if (other !== socket && (to === undefined || member.name === to) && mayGet(other)) send(other, { type: 'share', from: sender.name, data });
 			}
 		}
 	}
@@ -319,12 +327,13 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 
 	/** Tells everyone who else is there, and which parts of the mod they have in common. Someone with nothing in common isn't mentioned. */
 	function sendFriendLists() {
-		const partsOf = new Map([...members.keys()].map((socket) => [socket, LISTED.filter((part) => has(socket, part))]));
+		const partsOf = new Map([...members.keys()].map((socket) => [socket, [...LISTED, ...LISTED_LATER].filter((part) => has(socket, part))]));
 		for (const [socket, mine] of partsOf) {
 			const friends = [];
 			for (const [other, { uuid, name }] of members) {
-				const parts = partsOf.get(other).filter((part) => mine.includes(part));
-				if (other !== socket && parts.length > 0) friends.push({ uuid, name, parts });
+				const common = partsOf.get(other).filter((part) => mine.includes(part));
+				const [parts, also] = [LISTED, LISTED_LATER].map((listed) => common.filter((part) => listed.includes(part)));
+				if (other !== socket && common.length > 0) friends.push({ uuid, name, parts, also });
 			}
 			send(socket, { type: 'friends', friends });
 		}

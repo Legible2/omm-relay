@@ -9,6 +9,8 @@ const MAX_PLAYERS = 1000;
 
 // What the admin can choose for each player who is not whitelisted. The first one counts if they chose nothing.
 // "real" is what whitelisted players have: they get this part from the others, and the others get theirs.
+// For whitelisted players the admin can choose only about the games and the leaderboard. That is in "guests" as well,
+// so the copies of the list that older versions of the mod keep have it too.
 const PARTS = {
 	friends: ['off', 'real', 'fake'],
 	chat: ['off', 'real', 'fake'],
@@ -20,6 +22,8 @@ const PARTS = {
 	map: ['off', 'real', 'fake'],
 	emotes: ['off', 'real'],
 	rally: ['real', 'off'],
+	games: ['off', 'real', 'fake'],
+	leaderboard: ['off', 'real'],
 };
 const MAX_CLOCK_DIFFERENCE_MS = 24 * 60 * 60 * 1000;
 
@@ -38,7 +42,7 @@ function readList(list) {
 		: { version, players, guests };
 }
 
-/** Players who are not whitelisted, but for whom the admin chose something. */
+/** Players for whom the admin chose something. */
 function readGuests(guests) {
 	if (!Array.isArray(guests) || guests.length > MAX_PLAYERS) return null;
 	const isChoice = ([part, choice]) => Object.hasOwn(PARTS, part) && PARTS[part].includes(choice);
