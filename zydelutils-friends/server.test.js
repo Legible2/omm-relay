@@ -274,7 +274,7 @@ test('shared data goes to everyone else, or only to the friend it names', async 
 // What the admin chooses for players who are not whitelisted
 
 const USUAL = {
-	friends: 'fake', chat: 'fake', pings: 'fake', inventories: 'fake', chests: 'fake', kills: 'fake', log: 'fake', map: 'fake', emotes: 'off', rally: 'real',
+	friends: 'off', chat: 'off', pings: 'off', inventories: 'off', chests: 'off', kills: 'off', log: 'off', map: 'off', emotes: 'off', rally: 'real',
 };
 const PLACE = { server: 'play.example.net', world: 'one', dimension: 'minecraft:overworld', x: 1, y: 2, z: -3, color: 0x55ccff };
 
@@ -378,7 +378,7 @@ test('what the admin chooses counts at once, and goes away when someone is white
 
 	const second = await choose(2, { inventories: 'fake' });
 	assert.deepEqual(second.alice.at(-1), { type: 'viewed', on: false });
-	assert.deepEqual(second.dave, [{ type: 'access', allowed: false, admin: false, choices: USUAL }, friends()]);
+	assert.deepEqual(second.dave, [{ type: 'access', allowed: false, admin: false, choices: { ...USUAL, inventories: 'fake' } }, friends()]);
 	alice.send({ type: 'inventory', slots: {}, held: 2 });
 	assert.deepEqual((await heard(everyone)).dave, []);
 
@@ -440,11 +440,11 @@ test('the name is the one of the account, whatever the hello says', async (t) =>
 	assert.deepEqual(namesIn(await alice.next()), ['Bob']);
 });
 
-test('while there is no list, strangers get made-up things like always', async (t) => {
+test('while there is no list, everything but rallies is off for strangers', async (t) => {
 	const url = await relay(t);
 	const alice = await login(url, ALICE, 'Alice');
 	assert.equal(alice.access.allowed, false);
-	assert.equal(alice.access.choices.friends, 'fake');
+	assert.equal(alice.access.choices.friends, 'off');
 	assert.equal(alice.access.choices.rally, 'real');
 	alice.send({ type: 'hello', uuid: ALICE });
 	assert.deepEqual(await alice.next(), friends());

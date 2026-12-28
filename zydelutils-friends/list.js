@@ -10,14 +10,14 @@ const MAX_PLAYERS = 1000;
 // What the admin can choose for each player who is not whitelisted. The first one counts if they chose nothing.
 // "real" is what whitelisted players have: they get this part from the others, and the others get theirs.
 const PARTS = {
-	friends: ['fake', 'real', 'off'],
-	chat: ['fake', 'real', 'off'],
-	pings: ['fake', 'real', 'off'],
-	inventories: ['fake', 'real', 'off'],
-	chests: ['fake', 'real', 'off'],
-	kills: ['fake', 'real', 'off'],
-	log: ['fake', 'real', 'off'],
-	map: ['fake', 'real', 'off'],
+	friends: ['off', 'real', 'fake'],
+	chat: ['off', 'real', 'fake'],
+	pings: ['off', 'real', 'fake'],
+	inventories: ['off', 'real', 'fake'],
+	chests: ['off', 'real', 'fake'],
+	kills: ['off', 'real', 'fake'],
+	log: ['off', 'real', 'fake'],
+	map: ['off', 'real', 'fake'],
 	emotes: ['off', 'real'],
 	rally: ['real', 'off'],
 };
