@@ -5,8 +5,8 @@
 // "npm run hash" makes both again after a change.
 //
 // Knowing the password is not enough. Each player also proves which Minecraft account they have. The admin and the
-// players on the admin's list hear everything from each other, except that the admin can switch the games off and the
-// leaderboard on for each of them. Anyone else hears only what the admin chose for them, which is nothing but rallies if
+// players on the admin's list hear everything from each other, except for the games and the leaderboard, which the
+// admin can switch on for each of them. Anyone else hears only what the admin chose for them, which is nothing but rallies if
 // the admin chose nothing.
 const fs = require('node:fs');
 const path = require('node:path');
@@ -34,8 +34,8 @@ const SHARED = new Map(Object.entries({
 const LISTED = ['friends', 'pings', 'inventories', 'chests', 'kills', 'log', 'emotes'];
 // The same, but told apart from the others, because versions before 1.10.0 can't read a list with these in it.
 const LISTED_LATER = ['games', 'leaderboard'];
-// What the admin can also choose for whitelisted players, and what they get if the admin chose nothing.
-const FOR_WHITELISTED = { games: 'real', leaderboard: 'off' };
+// What whitelisted players only get if the admin switched it on for them. They have everything else.
+const FOR_WHITELISTED = ['games', 'leaderboard'];
 
 function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang = require('./mojang.js') }) {
 	if (!matches(HASH, passwordHash)) {
@@ -153,8 +153,7 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		const account = accounts.get(socket);
 		if (isAdmin(account)) return 'real';
 		const chosen = list?.guests.find((guest) => guest.id === account.id)?.choices ?? {};
-		if (isAllowed(socket)) return part in FOR_WHITELISTED ? chosen[part] ?? FOR_WHITELISTED[part] : 'real';
-		if (part === 'games') return chosen.games ?? choice(socket, 'friends'); // up to version 1.9.0 they belonged together
+		if (isAllowed(socket) && !FOR_WHITELISTED.includes(part)) return 'real';
 		return chosen[part] ?? PARTS[part][0];
 	}
 
