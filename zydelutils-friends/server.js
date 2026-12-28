@@ -1,20 +1,23 @@
 // ZydelUtils relay: passes messages between everyone who has the mod.
-// The password comes from config.json, the same file the mod is built with. On a host that gets its
-// files from a public repository, leave config.json out and set RELAY_PASSWORD there instead.
+// The password is in config.json, the same file the mod is built with. That file must stay off public
+// repositories, so a hosted relay uses password-hash.txt instead: it can check the password with it, but
+// nobody can read the password from it. "npm run hash" makes it again after a password change.
+const fs = require('node:fs');
+const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const NAME = /^[^\s\p{C}§]{1,32}$/u;
+const HASH = /^[0-9a-f]{64}$/;
 const MAX_CHAT_LENGTH = 256;
 
-function startRelay({ password, port, heartbeatMs = 15000 }) {
-	if (typeof password !== 'string' || password === '') {
-		throw new Error('Set a password in config.json first.');
+function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
+	if (!matches(HASH, passwordHash)) {
+		throw new Error('The password hash is missing or damaged. Run "npm run hash".');
 	}
 
-	const expected = digest('Bearer ' + Buffer.from(password).toString('base64'));
 	const friends = new Map(); // open connection -> { uuid, name }
 
 	const server = http.createServer((request, response) => {
@@ -24,7 +27,7 @@ function startRelay({ password, port, heartbeatMs = 15000 }) {
 
 	server.on('upgrade', (request, socket, head) => {
 		socket.on('error', () => socket.destroy());
-		if (!crypto.timingSafeEqual(digest(request.headers.authorization ?? ''), expected)) {
+		if (!knowsPassword(request.headers.authorization, passwordHash)) {
 			socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
 			return;
 		}
@@ -117,15 +120,24 @@ function matches(pattern, value) {
 	return typeof value === 'string' && pattern.test(value);
 }
 
-function digest(text) {
-	return crypto.createHash('sha256').update(text).digest();
+function hashPassword(password) {
+	if (typeof password !== 'string' || password === '') throw new Error('Set a password in config.json first.');
+	return crypto.createHash('sha256').update(password).digest('hex');
 }
 
-module.exports = { startRelay };
+function knowsPassword(authorization, passwordHash) {
+	const password = Buffer.from((authorization ?? '').replace(/^Bearer /, ''), 'base64').toString();
+	return password !== '' && crypto.timingSafeEqual(Buffer.from(hashPassword(password)), Buffer.from(passwordHash));
+}
+
+module.exports = { startRelay, hashPassword };
 
 if (require.main === module) {
-	const password = process.env.RELAY_PASSWORD || require('./config.json').password;
+	const config = path.join(__dirname, 'config.json');
+	const passwordHash = fs.existsSync(config)
+		? hashPassword(JSON.parse(fs.readFileSync(config, 'utf8')).password)
+		: fs.readFileSync(path.join(__dirname, 'password-hash.txt'), 'utf8').trim();
 	const port = Number(process.env.PORT ?? 8080);
-	const { server } = startRelay({ password, port });
+	const { server } = startRelay({ passwordHash, port });
 	server.on('listening', () => console.log(`ZydelUtils relay is running on port ${port}.`));
 }

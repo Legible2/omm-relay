@@ -2,14 +2,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { WebSocket } = require('ws');
-const { startRelay } = require('./server.js');
+const { startRelay, hashPassword } = require('./server.js');
 
 const ALICE = '00000000-0000-0000-0000-00000000000a';
 const BOB = '00000000-0000-0000-0000-00000000000b';
 const PASSWORD = 'pässword 1';
 
 async function relay(t, options = {}) {
-	const running = startRelay({ password: PASSWORD, port: 0, ...options });
+	const running = startRelay({ passwordHash: hashPassword(PASSWORD), port: 0, ...options });
 	await once(running.server, 'listening');
 	t.after(() => running.stop());
 	return `ws://localhost:${running.server.address().port}`;
@@ -59,8 +59,15 @@ for (const [label, password] of [['a wrong', 'nope'], ['an empty', ''], ['no', u
 	});
 }
 
+test('refuses the password hash itself, since that one is public', async (t) => {
+	const socket = dial(await relay(t), hashPassword(PASSWORD));
+	const [error] = await once(socket, 'error');
+	assert.match(error.message, /401/);
+});
+
 test('will not start without a password', () => {
-	assert.throws(() => startRelay({ password: '', port: 0 }), /password/);
+	assert.throws(() => hashPassword(''), /password/);
+	assert.throws(() => startRelay({ passwordHash: '', port: 0 }), /password/);
 });
 
 test('chat reaches everyone, and only the sender gets the id back', async (t) => {
