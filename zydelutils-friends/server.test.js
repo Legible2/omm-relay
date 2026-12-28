@@ -121,7 +121,8 @@ test('ignores junk and anyone who has not said hello', async (t) => {
 	for (const junk of ['not json', 'null', '[]', '5', { type: 'chat', text: 5 }, { type: 'chat', text: '' },
 		{ type: 'ping', dimension: 'a', x: 'b', y: 0, z: 0, color: 0 }, { type: 'ping', dimension: 'a', x: 0, y: 0, z: 0, color: -1 },
 		{ type: 'hello', uuid: 'x', name: 'Bob' }, { type: 'hello', uuid: ALICE, name: 'two words' }, { type: 'hello', uuid: ALICE }, { type: 'nope' },
-		{ type: 'view', name: 5 }, { type: 'inventory', slots: 'x', held: 0 }, { type: 'inventory', slots: [], held: 0 }, { type: 'inventory', slots: {}, held: 9 }]) {
+		{ type: 'view', name: 5 }, { type: 'inventory', slots: 'x', held: 0 }, { type: 'inventory', slots: [], held: 0 }, { type: 'inventory', slots: {}, held: 9 },
+		{ type: 'share' }, { type: 'share', data: null }, { type: 'share', data: 'x' }]) {
 		alice.send(junk);
 	}
 	alice.send({ type: 'chat', id: 2, text: 'still here' });
@@ -185,4 +186,21 @@ test('a full inventory of big items fits', async (t) => {
 	const slots = Object.fromEntries(Array.from({ length: 41 }, (_, slot) => [slot, { id: 'x'.repeat(16000) }]));
 	bob.send({ type: 'inventory', slots, held: 0 });
 	assert.deepEqual((await alice.next()).slots, slots);
+});
+
+test('shared data goes to everyone else, or only to the friend it names', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const carol = await join(url, '00000000-0000-0000-0000-00000000000c', 'Carol');
+	for (const friend of [alice, bob, carol]) await friend.next();
+
+	alice.send({ type: 'share', from: 'Carol', data: { kind: 'chests', chests: [1] } });
+	const expected = { type: 'share', from: 'Alice', data: { kind: 'chests', chests: [1] } };
+	assert.deepEqual(await bob.next(), expected);
+	assert.deepEqual(await carol.next(), expected);
+
+	alice.send({ type: 'share', to: 'Carol', data: { kind: 'want' } });
+	assert.deepEqual(await carol.next(), { type: 'share', from: 'Alice', data: { kind: 'want' } });
+	alice.send({ type: 'chat', id: 1, text: 'done' });
+	assert.equal((await bob.next()).text, 'done');
+	assert.equal((await alice.next()).text, 'done');
 });

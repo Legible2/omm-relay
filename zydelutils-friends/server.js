@@ -99,6 +99,13 @@ function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 			for (const [socket, friend] of friends) {
 				if (friend.viewing === sender.name) send(socket, { type: 'inventory', name: sender.name, slots, held });
 			}
+		} else if (message.type === 'share') {
+			// Anything the mods tell each other that the relay doesn't need to understand, like what is in chests.
+			const { to, data } = message;
+			if (data === null || typeof data !== 'object') return;
+			for (const [other, friend] of friends) {
+				if (other !== socket && (to === undefined || friend.name === to)) send(other, { type: 'share', from: sender.name, data });
+			}
 		}
 	}
 
