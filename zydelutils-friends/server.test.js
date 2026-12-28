@@ -440,10 +440,39 @@ test('the name is the one of the account, whatever the hello says', async (t) =>
 	assert.deepEqual(namesIn(await alice.next()), ['Bob']);
 });
 
+test('while there is no list, strangers get made-up things like always', async (t) => {
+	const url = await relay(t);
+	const alice = await login(url, ALICE, 'Alice');
+	assert.equal(alice.access.allowed, false);
+	assert.equal(alice.access.choices.friends, 'fake');
+	assert.equal(alice.access.choices.rally, 'real');
+	alice.send({ type: 'hello', uuid: ALICE });
+	assert.deepEqual(await alice.next(), friends());
+	const admin = await boss(url);
+	admin.send({ type: 'hello', uuid: BOSS });
+	assert.deepEqual(await admin.next(), friends());
+	alice.send({ type: 'chat', id: 1, text: 'hello?' });
+	alice.send({ type: 'hello', uuid: ALICE });
+	assert.deepEqual(await alice.next(), friends());
+	assert.deepEqual(admin.inbox.filter((message) => message.type === 'chat'), []);
+});
+
+test('while there is no list, someone who brings one that cannot be checked is told nothing', async (t) => {
+	const url = await relay(t);
+	const alice = await login(url, ALICE, 'Alice', { list: { version: 5, players: [{ id: ALICE, name: 'Alice' }] } });
+	assert.equal(alice.access.allowed, null); // so their mod stays as it was and keeps the list
+	assert.equal(alice.access.choices, undefined);
+	alice.send({ type: 'hello', uuid: ALICE });
+	assert.equal((await alice.next()).allowed, null);
+	const bob = await login(url, BOB, 'Bob', { list: EVERYONE });
+	assert.equal(bob.access.allowed, true);
+	assert.equal((await alice.next()).allowed, true);
+});
+
 test('without a list only the admin gets in, and adding and removing works at once', async (t) => {
 	const url = await relay(t);
 	const alice = await login(url, ALICE, 'Alice', { build: '0123456789abcdef' });
-	assert.equal(alice.access.allowed, null);
+	assert.equal(alice.access.allowed, false);
 	const admin = await boss(url);
 	assert.equal(admin.access.allowed, true);
 	assert.equal(admin.access.admin, true);

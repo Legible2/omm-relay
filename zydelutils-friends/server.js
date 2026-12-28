@@ -108,6 +108,7 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			return;
 		}
 		if (socket.readyState !== WebSocket.OPEN) return;
+		socket.broughtList = Boolean(message.list);
 		accounts.set(socket, { ...account, build: matches(BUILD, message.build) ? message.build : undefined });
 		remember(socket);
 		if (!isAdmin(account)) tellAccess(socket);
@@ -153,10 +154,17 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		return choice(socket, part) === 'real';
 	}
 
-	// Without a list nobody can say who is on it, so allowed is null then. That is not the same as being taken off.
+	/**
+	 * Whoever is on the list has a copy and brings it along. So while there is no list, only someone whose copy can't be
+	 * checked may be on it. They are told null, so their mod stays as it was. Everyone else is a stranger like always.
+	 */
+	function mayBeAllowed(socket) {
+		return list === null && socket.broughtList && !isAllowed(socket);
+	}
+
 	function tellAccess(socket) {
 		const account = accounts.get(socket);
-		const allowed = isAllowed(socket) || (list === null ? null : false);
+		const allowed = mayBeAllowed(socket) ? null : isAllowed(socket);
 		const access = { type: 'access', allowed, admin: isAdmin(account) };
 		if (allowed && list) access.list = list;
 		if (allowed === false) access.choices = Object.fromEntries(Object.keys(PARTS).map((part) => [part, choice(socket, part)]));
@@ -195,7 +203,7 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		if (message.type === 'hello') {
 			if (!account) {
 				tellOldVersion(socket);
-			} else if (!isAllowed(socket) && list === null) {
+			} else if (mayBeAllowed(socket)) {
 				tellAccess(socket); // so they notice that the connection still works
 			} else if (matches(UUID, message.uuid)) {
 				// The server someone plays on may know them by another UUID, but the name is the one of their account.
