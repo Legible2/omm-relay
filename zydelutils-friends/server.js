@@ -12,18 +12,19 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const NAME = /^[^\s\p{C}§]{1,32}$/u;
 const HASH = /^[0-9a-f]{64}$/;
 const MAX_CHAT_LENGTH = 256;
+const MAX_MESSAGE_BYTES = 1024 * 1024; // enough for an inventory full of shulker boxes
 
 function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 	if (!matches(HASH, passwordHash)) {
 		throw new Error('The password hash is missing or damaged. Run "npm run hash".');
 	}
 
-	const friends = new Map(); // open connection -> { uuid, name }
+	const friends = new Map(); // open connection -> { uuid, name, viewing: the name of the friend whose inventory this one looks at }
 
 	const server = http.createServer((request, response) => {
 		response.end('ZydelUtils relay is running.\n');
 	});
-	const sockets = new WebSocketServer({ noServer: true, maxPayload: 4096 });
+	const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
 	server.on('upgrade', (request, socket, head) => {
 		socket.on('error', () => socket.destroy());
@@ -39,7 +40,11 @@ function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 		socket.on('pong', () => { socket.alive = true; });
 		socket.on('error', () => socket.terminate());
 		socket.on('close', () => {
-			if (friends.delete(socket)) sendFriendLists();
+			const friend = friends.get(socket);
+			if (!friend) return;
+			friends.delete(socket);
+			sendFriendLists();
+			if (friend.viewing) tellViewed(friend.viewing);
 		});
 		socket.on('message', (data) => {
 			let message;
@@ -55,8 +60,10 @@ function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 	function receive(socket, message) {
 		if (message.type === 'hello') {
 			if (!matches(UUID, message.uuid) || !matches(NAME, message.name)) return;
-			friends.set(socket, { uuid: message.uuid, name: message.name });
+			const before = friends.get(socket);
+			friends.set(socket, { ...before, uuid: message.uuid, name: message.name });
 			sendFriendLists();
+			if (before?.name !== message.name && isViewed(message.name)) tellViewed(message.name);
 			return;
 		}
 
@@ -79,13 +86,38 @@ function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 			if (!Number.isInteger(color) || color < 0 || color > 0xffffff) return;
 			const ping = { type: 'ping', uuid: sender.uuid, name: sender.name, dimension, x, y, z, color };
 			for (const friend of friends.keys()) send(friend, ping);
+		} else if (message.type === 'view') {
+			const before = sender.viewing;
+			sender.viewing = matches(NAME, message.name) ? message.name : undefined;
+			if (before && before !== sender.viewing) tellViewed(before);
+			if (sender.viewing) tellViewed(sender.viewing);
+		} else if (message.type === 'inventory') {
+			// The changed slots, or null while the sender is not in a world.
+			const { slots, held } = message;
+			if (typeof slots !== 'object' || Array.isArray(slots)) return;
+			if (slots !== null && !(Number.isInteger(held) && held >= 0 && held <= 8)) return;
+			for (const [socket, friend] of friends) {
+				if (friend.viewing === sender.name) send(socket, { type: 'inventory', name: sender.name, slots, held });
+			}
+		}
+	}
+
+	function isViewed(name) {
+		return [...friends.values()].some((friend) => friend.viewing === name);
+	}
+
+	// A friend sends their inventory only while someone looks at it. Each "on" makes them send all of it again,
+	// so someone who just started looking gets everything and not only the next change.
+	function tellViewed(name) {
+		for (const [socket, friend] of friends) {
+			if (friend.name === name) send(socket, { type: 'viewed', on: isViewed(name) });
 		}
 	}
 
 	function sendFriendLists() {
 		for (const socket of friends.keys()) {
-			const others = [...friends].filter(([other]) => other !== socket).map(([, friend]) => friend.uuid);
-			send(socket, { type: 'friends', uuids: others });
+			const others = [...friends].filter(([other]) => other !== socket).map(([, friend]) => friend);
+			send(socket, { type: 'friends', uuids: others.map((friend) => friend.uuid), names: others.map((friend) => friend.name) });
 		}
 	}
 

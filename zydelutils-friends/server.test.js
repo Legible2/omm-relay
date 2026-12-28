@@ -44,10 +44,10 @@ async function join(url, uuid, name, options) {
 async function aliceAndBob(t, options) {
 	const url = await relay(t, options);
 	const alice = await join(url, ALICE, 'Alice');
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [] });
+	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [], names: [] });
 	const bob = await join(url, BOB, 'Bob');
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [BOB] });
-	assert.deepEqual(await bob.next(), { type: 'friends', uuids: [ALICE] });
+	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [BOB], names: ['Bob'] });
+	assert.deepEqual(await bob.next(), { type: 'friends', uuids: [ALICE], names: ['Alice'] });
 	return { url, alice, bob };
 }
 
@@ -95,13 +95,13 @@ test('a new hello replaces the old identity', async (t) => {
 	const { alice, bob } = await aliceAndBob(t);
 	const offline = '00000000-0000-3000-8000-0000000000bb';
 	bob.send({ type: 'hello', uuid: offline, name: 'Bob' });
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [offline] });
+	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [offline], names: ['Bob'] });
 });
 
 test('friends are told when someone leaves', async (t) => {
 	const { alice, bob } = await aliceAndBob(t);
 	bob.socket.close();
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [] });
+	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [], names: [] });
 });
 
 test('a connection that stops answering is dropped', async (t) => {
@@ -109,8 +109,8 @@ test('a connection that stops answering is dropped', async (t) => {
 	const alice = await join(url, ALICE, 'Alice');
 	await alice.next();
 	await join(url, BOB, 'Bob', { autoPong: false });
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [BOB] });
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [] });
+	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [BOB], names: ['Bob'] });
+	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [], names: [] });
 	assert.equal(alice.socket.readyState, WebSocket.OPEN);
 });
 
@@ -120,10 +120,69 @@ test('ignores junk and anyone who has not said hello', async (t) => {
 	stranger.send({ type: 'chat', id: 1, text: 'who am I' });
 	for (const junk of ['not json', 'null', '[]', '5', { type: 'chat', text: 5 }, { type: 'chat', text: '' },
 		{ type: 'ping', dimension: 'a', x: 'b', y: 0, z: 0, color: 0 }, { type: 'ping', dimension: 'a', x: 0, y: 0, z: 0, color: -1 },
-		{ type: 'hello', uuid: 'x', name: 'Bob' }, { type: 'hello', uuid: ALICE, name: 'two words' }, { type: 'hello', uuid: ALICE }, { type: 'nope' }]) {
+		{ type: 'hello', uuid: 'x', name: 'Bob' }, { type: 'hello', uuid: ALICE, name: 'two words' }, { type: 'hello', uuid: ALICE }, { type: 'nope' },
+		{ type: 'view', name: 5 }, { type: 'inventory', slots: 'x', held: 0 }, { type: 'inventory', slots: [], held: 0 }, { type: 'inventory', slots: {}, held: 9 }]) {
 		alice.send(junk);
 	}
 	alice.send({ type: 'chat', id: 2, text: 'still here' });
 	assert.equal((await bob.next()).text, 'still here');
 	assert.equal(bob.inbox.length, 0);
+});
+
+const ITEMS = { 0: { id: 'minecraft:stone', count: 3 }, 40: null };
+
+test('an inventory goes only to the friends looking at it', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const carol = await join(url, '00000000-0000-0000-0000-00000000000c', 'Carol');
+	for (const friend of [alice, bob, carol]) await friend.next();
+
+	alice.send({ type: 'view', name: 'Bob' });
+	assert.deepEqual(await bob.next(), { type: 'viewed', on: true });
+	bob.send({ type: 'inventory', name: 'Carol', slots: ITEMS, held: 2 });
+	assert.deepEqual(await alice.next(), { type: 'inventory', name: 'Bob', slots: ITEMS, held: 2 });
+	bob.send({ type: 'inventory', slots: null });
+	assert.deepEqual(await alice.next(), { type: 'inventory', name: 'Bob', slots: null });
+
+	alice.send({ type: 'view' });
+	assert.deepEqual(await bob.next(), { type: 'viewed', on: false });
+	bob.send({ type: 'inventory', slots: ITEMS, held: 0 });
+	bob.send({ type: 'chat', id: 1, text: 'done' });
+	assert.equal((await alice.next()).text, 'done');
+	assert.equal((await carol.next()).text, 'done');
+});
+
+test('a friend is told until the last one stops looking, also when that one leaves', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const carol = await join(url, '00000000-0000-0000-0000-00000000000c', 'Carol');
+	await bob.next();
+	alice.send({ type: 'view', name: 'Bob' });
+	assert.deepEqual(await bob.next(), { type: 'viewed', on: true });
+	carol.send({ type: 'view', name: 'Bob' });
+	assert.deepEqual(await bob.next(), { type: 'viewed', on: true });
+	alice.send({ type: 'view' });
+	assert.deepEqual(await bob.next(), { type: 'viewed', on: true });
+	carol.socket.close();
+	assert.equal((await bob.next()).type, 'friends');
+	assert.deepEqual(await bob.next(), { type: 'viewed', on: false });
+});
+
+test('looking goes on after a repeated hello and after the friend reconnects', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	alice.send({ type: 'view', name: 'Bob' });
+	assert.deepEqual(await bob.next(), { type: 'viewed', on: true });
+	alice.send({ type: 'hello', uuid: ALICE, name: 'Alice' });
+	assert.equal((await bob.next()).type, 'friends');
+	bob.socket.close();
+	const again = await join(url, BOB, 'Bob');
+	assert.equal((await again.next()).type, 'friends');
+	assert.deepEqual(await again.next(), { type: 'viewed', on: true });
+});
+
+test('a full inventory of big items fits', async (t) => {
+	const { alice, bob } = await aliceAndBob(t);
+	alice.send({ type: 'view', name: 'Bob' });
+	await bob.next();
+	const slots = Object.fromEntries(Array.from({ length: 41 }, (_, slot) => [slot, { id: 'x'.repeat(16000) }]));
+	bob.send({ type: 'inventory', slots, held: 0 });
+	assert.deepEqual((await alice.next()).slots, slots);
 });
