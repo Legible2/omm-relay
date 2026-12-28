@@ -1,0 +1,75 @@
+// The list of players who may use the mod. The admin signs it with the chat key of their Minecraft account, which
+// Mojang has signed in turn. So a relay that forgot the list, like a free one does after each sleep, can take it back
+// from any friend, and still nobody but the admin can change it.
+const crypto = require('node:crypto');
+
+const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const NAME = /^[^\s\p{C}§]{1,32}$/u;
+const MAX_PLAYERS = 1000;
+
+// What the admin can choose for each player who is not whitelisted. The first one counts if they chose nothing.
+// "real" is what whitelisted players have: they get this part from the others, and the others get theirs.
+const PARTS = {
+	friends: ['fake', 'real', 'off'],
+	chat: ['fake', 'real', 'off'],
+	pings: ['fake', 'real', 'off'],
+	inventories: ['fake', 'real', 'off'],
+	chests: ['fake', 'real', 'off'],
+	kills: ['fake', 'real', 'off'],
+	log: ['fake', 'real', 'off'],
+	map: ['fake', 'real', 'off'],
+	emotes: ['off', 'real'],
+	rally: ['real', 'off'],
+};
+const MAX_CLOCK_DIFFERENCE_MS = 24 * 60 * 60 * 1000;
+
+/** Returns only the parts of a list that belong there, or null if it is not one. */
+function readList(list) {
+	if (list === null || typeof list !== 'object' || !Array.isArray(list.players) || list.players.length > MAX_PLAYERS) return null;
+	// The newest list counts, so one from the far future would stay forever.
+	if (!Number.isSafeInteger(list.version) || list.version <= 0 || list.version > Date.now() + MAX_CLOCK_DIFFERENCE_MS) return null;
+	if (!list.players.every((player) => UUID.test(player?.id) && typeof player.name === 'string' && NAME.test(player.name))) return null;
+	const players = list.players.map(({ id, name }) => ({ id, name }));
+	const guests = readGuests(list.guests ?? []);
+	if (guests === null) return null;
+	const { version, admin, key, keyExpiresAt, keySignature, signature } = list;
+	return UUID.test(admin) && Number.isSafeInteger(keyExpiresAt) && [key, keySignature, signature].every((value) => typeof value === 'string')
+		? { version, players, guests, admin, key, keyExpiresAt, keySignature, signature }
+		: { version, players, guests };
+}
+
+/** Players who are not whitelisted, but for whom the admin chose something. */
+function readGuests(guests) {
+	if (!Array.isArray(guests) || guests.length > MAX_PLAYERS) return null;
+	const isChoice = ([part, choice]) => Object.hasOwn(PARTS, part) && PARTS[part].includes(choice);
+	const isGuest = (guest) => UUID.test(guest?.id) && typeof guest.name === 'string' && NAME.test(guest.name)
+		&& guest.choices !== null && typeof guest.choices === 'object' && Object.entries(guest.choices).every(isChoice);
+	return guests.every(isGuest) ? guests.map(({ id, name, choices }) => ({ id, name, choices: { ...choices } })) : null;
+}
+
+/** What the admin signs. The mod puts together the same text. */
+function signedText({ version, players, guests }) {
+	const choicesOf = (guest) => Object.keys(guest.choices).sort().map((part) => ` ${part}=${guest.choices[part]}`).join('');
+	return ['zydelutils-list', version, ...players.map(({ id, name }) => `${id} ${name}`),
+		...guests.map((guest) => `guest ${guest.id} ${guest.name}${choicesOf(guest)}`)].join('\n');
+}
+
+/** Whether the admin really made this list. Throws if Mojang can't be asked. */
+async function isSignedByAdmin(list, isAdminName, mojang) {
+	if (list.signature === undefined || list.version > list.keyExpiresAt) return false;
+	const certificateKeys = await mojang.certificateKeys();
+	try {
+		const owner = Buffer.alloc(24);
+		owner.write(list.admin.replaceAll('-', ''), 'hex');
+		owner.writeBigInt64BE(BigInt(list.keyExpiresAt), 16);
+		const key = Buffer.from(list.key, 'base64');
+		const certified = certificateKeys.some((mojangKey) => crypto.verify('sha1', Buffer.concat([owner, key]), mojangKey, Buffer.from(list.keySignature, 'base64')));
+		if (!certified || !crypto.verify('sha256', Buffer.from(signedText(list)), { key, format: 'der', type: 'spki' }, Buffer.from(list.signature, 'base64'))) return false;
+	} catch {
+		return false; // not a key at all
+	}
+	const name = await mojang.nameOf(list.admin);
+	return name !== null && isAdminName(name);
+}
+
+module.exports = { PARTS, readList, signedText, isSignedByAdmin };

@@ -1,25 +1,49 @@
 // ZydelUtils relay: passes messages between everyone who has the mod.
 // The password is in config.json, the same file the mod is built with. That file must stay off public
 // repositories, so a hosted relay uses password-hash.txt instead: it can check the password with it, but
-// nobody can read the password from it. "npm run hash" makes it again after a password change.
+// nobody can read the password from it. The admin's name is kept the same way, in admin-hash.txt.
+// "npm run hash" makes both again after a change.
+//
+// Knowing the password is not enough. Each player also proves which Minecraft account they have. The admin and the
+// players on the admin's list hear everything from each other. Anyone else hears only what the admin chose for them,
+// which is nothing but rallies if the admin chose nothing.
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
+const { PARTS, readList, isSignedByAdmin } = require('./list.js');
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const NAME = /^[^\s\p{C}§]{1,32}$/u;
 const HASH = /^[0-9a-f]{64}$/;
+const BUILD = /^[0-9a-f]{16}$/;
+const MAX_STRANGERS = 1000;
 const MAX_CHAT_LENGTH = 256;
 const MAX_MESSAGE_BYTES = 1024 * 1024; // enough for an inventory full of shulker boxes
+const MAX_COORDINATE = 30_000_000;
+const RALLY_PAUSE_MS = 2000;
 
-function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
+// Which part of the mod the things belong to that the mods share with each other. Others are only for whitelisted players.
+const SHARED = new Map(Object.entries({
+	where: 'friends', status: 'inventories', compare: 'chests', times: 'chests', wanted: 'chests', chests: 'chests',
+	kills: 'kills', said: 'log', emote: 'emotes', rally: 'rally',
+}));
+// The parts for which the mod has to know who else has them.
+const LISTED = ['friends', 'inventories', 'chests', 'kills', 'log', 'emotes'];
+
+function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang = require('./mojang.js') }) {
 	if (!matches(HASH, passwordHash)) {
 		throw new Error('The password hash is missing or damaged. Run "npm run hash".');
 	}
+	if (!matches(HASH, adminHash)) {
+		throw new Error('The admin hash is missing or damaged. Run "npm run hash".');
+	}
 
-	const friends = new Map(); // open connection -> { uuid, name, viewing: the name of the friend whose inventory this one looks at }
+	const accounts = new Map(); // open connection -> { id, name, build } of the Minecraft account that it proved to have, and which build of the mod it uses
+	const strangers = new Map(); // account id -> { id, name, build, seenAt } of everyone who came without being on the list
+	let list = null; // the newest list of allowed players, null until someone brings it
+	const members = new Map(); // open connection that says hello -> { uuid, name, viewing: the name of the friend whose inventory this one looks at }
 
 	const server = http.createServer((request, response) => {
 		response.end('ZydelUtils relay is running.\n');
@@ -40,11 +64,9 @@ function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 		socket.on('pong', () => { socket.alive = true; });
 		socket.on('error', () => socket.terminate());
 		socket.on('close', () => {
-			const friend = friends.get(socket);
-			if (!friend) return;
-			friends.delete(socket);
-			sendFriendLists();
-			if (friend.viewing) tellViewed(friend.viewing);
+			remember(socket);
+			if (accounts.delete(socket)) tellAdmin();
+			leave(socket);
 		});
 		socket.on('message', (data) => {
 			let message;
@@ -55,38 +77,181 @@ function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 			}
 			if (message !== null && typeof message === 'object') receive(socket, message);
 		});
+		socket.challenge = crypto.randomBytes(20).toString('hex');
+		send(socket, { type: 'challenge', challenge: socket.challenge });
+	}
+
+	function leave(socket) {
+		const member = members.get(socket);
+		if (!member) return;
+		members.delete(socket);
+		sendFriendLists();
+		if (member.viewing) tellViewed(member.viewing);
+	}
+
+	// Who may use the mod
+
+	async function login(socket, message) {
+		const { challenge } = socket;
+		if (!challenge || !matches(NAME, message.name)) return;
+		socket.challenge = undefined;
+		let account;
+		try {
+			account = await mojang.hasJoined(message.name, serverId(challenge));
+			if (account && message.list) await offerList(message.list, account);
+		} catch {
+			send(socket, { type: 'loginFailed', reason: "Minecraft's account servers can't be reached" });
+			return;
+		}
+		if (!account) {
+			send(socket, { type: 'loginFailed', reason: "Minecraft's account servers don't know this login" });
+			return;
+		}
+		if (socket.readyState !== WebSocket.OPEN) return;
+		accounts.set(socket, { ...account, build: matches(BUILD, message.build) ? message.build : undefined });
+		remember(socket);
+		if (!isAdmin(account)) tellAccess(socket);
+		tellAdmin();
+	}
+
+	async function offerList(offered, account) {
+		const read = readList(offered);
+		const isNewer = () => read !== null && (list === null || read.version > list.version);
+		if (!isNewer() || !isAdmin(account) && !(await isSignedByAdmin(read, isAdminName, mojang))) return;
+		if (!isNewer()) return; // another one came in the meantime
+		list = read;
+		for (const socket of accounts.keys()) tellAccess(socket);
+		const viewed = new Set([...members.values()].flatMap(({ viewing }) => viewing ?? []));
+		for (const [socket, member] of members) {
+			if (!has(socket, 'inventories')) member.viewing = undefined;
+		}
+		sendFriendLists();
+		viewed.forEach(tellViewed);
+	}
+
+	function isAdminName(name) {
+		return hash(name.toLowerCase()) === adminHash;
+	}
+
+	function isAdmin(account) {
+		return isAdminName(account.name);
+	}
+
+	function isAllowed(socket) {
+		const account = accounts.get(socket);
+		return account !== undefined && (isAdmin(account) || list !== null && list.players.some((player) => player.id === account.id));
+	}
+
+	/** What someone gets of one part of the mod: 'real', 'fake' or 'off'. The mod makes up what is fake by itself. */
+	function choice(socket, part) {
+		if (isAllowed(socket)) return 'real';
+		const { id } = accounts.get(socket);
+		return list?.guests.find((guest) => guest.id === id)?.choices[part] ?? PARTS[part][0];
+	}
+
+	function has(socket, part) {
+		return choice(socket, part) === 'real';
+	}
+
+	// Without a list nobody can say who is on it, so allowed is null then. That is not the same as being taken off.
+	function tellAccess(socket) {
+		const account = accounts.get(socket);
+		const allowed = isAllowed(socket) || (list === null ? null : false);
+		const access = { type: 'access', allowed, admin: isAdmin(account) };
+		if (allowed && list) access.list = list;
+		if (allowed === false) access.choices = Object.fromEntries(Object.keys(PARTS).map((part) => [part, choice(socket, part)]));
+		if (access.admin) access.waiting = waiting();
+		send(socket, access);
+	}
+
+	function remember(socket) {
+		const account = accounts.get(socket);
+		if (!account || isAllowed(socket)) return;
+		strangers.delete(account.id); // so the one who hasn't been here for the longest time comes first
+		strangers.set(account.id, { ...account, seenAt: Date.now() });
+		if (strangers.size > MAX_STRANGERS) strangers.delete(strangers.keys().next().value);
+	}
+
+	/** Players with the mod who are not on the list, for the admin. Those who left stay until the relay restarts. */
+	function waiting() {
+		for (const socket of accounts.keys()) remember(socket);
+		const online = new Set([...accounts.values()].map((account) => account.id));
+		return [...strangers.values()].filter((stranger) => !list?.players.some((player) => player.id === stranger.id))
+			.map((stranger) => ({ ...stranger, online: online.has(stranger.id) }));
+	}
+
+	function tellAdmin() {
+		for (const [socket, account] of accounts) {
+			if (isAdmin(account)) tellAccess(socket);
+		}
 	}
 
 	function receive(socket, message) {
+		if (message.type === 'login') {
+			login(socket, message);
+			return;
+		}
+		const account = accounts.get(socket);
 		if (message.type === 'hello') {
-			if (!matches(UUID, message.uuid) || !matches(NAME, message.name)) return;
-			const before = friends.get(socket);
-			friends.set(socket, { ...before, uuid: message.uuid, name: message.name });
-			sendFriendLists();
-			if (before?.name !== message.name && isViewed(message.name)) tellViewed(message.name);
+			if (!account) {
+				tellOldVersion(socket);
+			} else if (!isAllowed(socket) && list === null) {
+				tellAccess(socket); // so they notice that the connection still works
+			} else if (matches(UUID, message.uuid)) {
+				// The server someone plays on may know them by another UUID, but the name is the one of their account.
+				const before = members.get(socket);
+				members.set(socket, { ...before, uuid: message.uuid, name: account.name });
+				sendFriendLists();
+				if (!before && isViewed(account.name)) tellViewed(account.name);
+			}
+			return;
+		}
+		if (message.type === 'scare') {
+			// Only the admin can send one, and only to players who are not on the list.
+			if (!account || !isAdmin(account)) return;
+			for (const [other, { id }] of accounts) {
+				if (id !== message.id || isAllowed(other)) continue;
+				other.scare = true;
+				send(other, { type: 'scare' });
+			}
+			return;
+		}
+		if (message.type === 'scared') {
+			if (!account || !socket.scare) return;
+			socket.scare = false; // one answer for each
+			for (const [other, admin] of accounts) {
+				if (isAdmin(admin)) send(other, { type: 'scared', name: account.name });
+			}
+			return;
+		}
+		if (message.type === 'list') {
+			if (!account || !isAdmin(account)) return;
+			offerList(message.list, account).then(() => tellAccess(socket));
 			return;
 		}
 
-		const sender = friends.get(socket);
+		const sender = members.get(socket);
 		if (!sender) return;
 
 		if (message.type === 'chat') {
-			if (typeof message.text !== 'string') return;
+			if (typeof message.text !== 'string' || !has(socket, 'chat')) return;
 			const text = message.text.replace(/[\p{Cc}§]/gu, '').slice(0, MAX_CHAT_LENGTH);
 			if (text === '') return;
 			const chat = { type: 'chat', name: sender.name, text };
-			for (const friend of friends.keys()) {
+			for (const other of members.keys()) {
 				// The sender gets its own id back, which is how it knows the message went out.
-				send(friend, friend === socket ? { ...chat, id: message.id } : chat);
+				if (has(other, 'chat')) send(other, other === socket ? { ...chat, id: message.id } : chat);
 			}
 		} else if (message.type === 'ping') {
 			const { dimension, x, y, z, color } = message;
-			if (typeof dimension !== 'string' || dimension.length > 256) return;
-			if (![x, y, z].every(Number.isFinite)) return;
-			if (!Number.isInteger(color) || color < 0 || color > 0xffffff) return;
+			if (!has(socket, 'pings') || !isShortText(dimension)) return;
+			if (![x, y, z].every(Number.isFinite) || !isColor(color)) return;
 			const ping = { type: 'ping', uuid: sender.uuid, name: sender.name, dimension, x, y, z, color };
-			for (const friend of friends.keys()) send(friend, ping);
+			for (const other of members.keys()) {
+				if (has(other, 'pings')) send(other, ping);
+			}
 		} else if (message.type === 'view') {
+			if (!has(socket, 'inventories')) return;
 			const before = sender.viewing;
 			sender.viewing = matches(NAME, message.name) ? message.name : undefined;
 			if (before && before !== sender.viewing) tellViewed(before);
@@ -94,37 +259,63 @@ function startRelay({ passwordHash, port, heartbeatMs = 15000 }) {
 		} else if (message.type === 'inventory') {
 			// The changed slots, or null while the sender is not in a world.
 			const { slots, held } = message;
-			if (typeof slots !== 'object' || Array.isArray(slots)) return;
+			if (typeof slots !== 'object' || Array.isArray(slots) || !has(socket, 'inventories')) return;
 			if (slots !== null && !(Number.isInteger(held) && held >= 0 && held <= 8)) return;
-			for (const [socket, friend] of friends) {
-				if (friend.viewing === sender.name) send(socket, { type: 'inventory', name: sender.name, slots, held });
+			for (const [other, member] of members) {
+				if (member.viewing === sender.name) send(other, { type: 'inventory', name: sender.name, slots, held });
 			}
 		} else if (message.type === 'share') {
 			// Anything the mods tell each other that the relay doesn't need to understand, like what is in chests.
-			const { to, data } = message;
+			const { to } = message;
+			let { data } = message;
 			if (data === null || typeof data !== 'object') return;
-			for (const [other, friend] of friends) {
-				if (other !== socket && (to === undefined || friend.name === to)) send(other, { type: 'share', from: sender.name, data });
+			if (data.kind === 'rally') {
+				// This one can come from anybody, so nothing gets through that the mod of the others couldn't handle.
+				data = readRally(data.rally);
+				if (data === null || Date.now() - (sender.ralliedAt ?? 0) < RALLY_PAUSE_MS) return;
+				sender.ralliedAt = Date.now();
+			}
+			const part = SHARED.get(data.kind);
+			const shares = (someone) => part === undefined ? isAllowed(someone) : has(someone, part);
+			if (!shares(socket)) return;
+			for (const [other, member] of members) {
+				if (other !== socket && (to === undefined || member.name === to) && shares(other)) send(other, { type: 'share', from: sender.name, data });
 			}
 		}
 	}
 
+	/** Up to version 1.4.0 the mod says hello without a login. An empty list of friends keeps it from connecting again and again. */
+	function tellOldVersion(socket) {
+		if (!socket.challenge) return; // the login is still being checked
+		if (!socket.toldOldVersion) {
+			socket.toldOldVersion = true;
+			send(socket, { type: 'chat', name: 'ZydelUtils', text: 'This version is too old to reach your friends. Get the new jar.' });
+		}
+		send(socket, { type: 'friends', uuids: [], names: [] });
+	}
+
 	function isViewed(name) {
-		return [...friends.values()].some((friend) => friend.viewing === name);
+		return [...members.values()].some((member) => member.viewing === name);
 	}
 
 	// A friend sends their inventory only while someone looks at it. Each "on" makes them send all of it again,
 	// so someone who just started looking gets everything and not only the next change.
 	function tellViewed(name) {
-		for (const [socket, friend] of friends) {
-			if (friend.name === name) send(socket, { type: 'viewed', on: isViewed(name) });
+		for (const [socket, member] of members) {
+			if (member.name === name) send(socket, { type: 'viewed', on: has(socket, 'inventories') && isViewed(name) });
 		}
 	}
 
+	/** Tells everyone who else is there, and which parts of the mod they have in common. Someone with nothing in common isn't mentioned. */
 	function sendFriendLists() {
-		for (const socket of friends.keys()) {
-			const others = [...friends].filter(([other]) => other !== socket).map(([, friend]) => friend);
-			send(socket, { type: 'friends', uuids: others.map((friend) => friend.uuid), names: others.map((friend) => friend.name) });
+		const partsOf = new Map([...members.keys()].map((socket) => [socket, LISTED.filter((part) => has(socket, part))]));
+		for (const [socket, mine] of partsOf) {
+			const friends = [];
+			for (const [other, { uuid, name }] of members) {
+				const parts = partsOf.get(other).filter((part) => mine.includes(part));
+				if (other !== socket && parts.length > 0) friends.push({ uuid, name, parts });
+			}
+			send(socket, { type: 'friends', friends });
 		}
 	}
 
@@ -159,9 +350,39 @@ function matches(pattern, value) {
 	return typeof value === 'string' && pattern.test(value);
 }
 
+function isShortText(value) {
+	return typeof value === 'string' && value.length <= 256;
+}
+
+function isColor(value) {
+	return Number.isInteger(value) && value >= 0 && value <= 0xffffff;
+}
+
+/** Returns only what belongs to a rally, or null if it is not one. */
+function readRally(rally) {
+	const { server, world, dimension, x, y, z, color } = rally ?? {};
+	if (![world, dimension].every(isShortText) || server !== undefined && !isShortText(server)) return null;
+	if (![x, y, z].every((value) => Number.isInteger(value) && Math.abs(value) <= MAX_COORDINATE) || !isColor(color)) return null;
+	return { kind: 'rally', rally: { server, world, dimension, x, y, z, color } };
+}
+
+function hash(text) {
+	return crypto.createHash('sha256').update(text).digest('hex');
+}
+
 function hashPassword(password) {
 	if (typeof password !== 'string' || password === '') throw new Error('Set a password in config.json first.');
-	return crypto.createHash('sha256').update(password).digest('hex');
+	return hash(password);
+}
+
+function hashAdmin(name) {
+	if (!matches(NAME, name)) throw new Error('Set the Minecraft name of the admin in config.json first.');
+	return hash(name.toLowerCase());
+}
+
+/** What a player proves their account for. The mod makes the same from the challenge, so a relay can't pick one that lets it join a server as them. */
+function serverId(challenge) {
+	return crypto.createHash('sha1').update('zydelutils ' + challenge).digest('hex');
 }
 
 function knowsPassword(authorization, passwordHash) {
@@ -169,14 +390,15 @@ function knowsPassword(authorization, passwordHash) {
 	return password !== '' && crypto.timingSafeEqual(Buffer.from(hashPassword(password)), Buffer.from(passwordHash));
 }
 
-module.exports = { startRelay, hashPassword };
+module.exports = { startRelay, hashPassword, hashAdmin, serverId };
 
 if (require.main === module) {
-	const config = path.join(__dirname, 'config.json');
-	const passwordHash = fs.existsSync(config)
-		? hashPassword(JSON.parse(fs.readFileSync(config, 'utf8')).password)
-		: fs.readFileSync(path.join(__dirname, 'password-hash.txt'), 'utf8').trim();
+	const file = path.join(__dirname, 'config.json');
+	const config = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+	const readHash = (name) => fs.readFileSync(path.join(__dirname, name), 'utf8').trim();
+	const passwordHash = config ? hashPassword(config.password) : readHash('password-hash.txt');
+	const adminHash = config ? hashAdmin(config.admin) : readHash('admin-hash.txt');
 	const port = Number(process.env.PORT ?? 8080);
-	const { server } = startRelay({ passwordHash, port });
+	const { server } = startRelay({ passwordHash, adminHash, port });
 	server.on('listening', () => console.log(`ZydelUtils relay is running on port ${port}.`));
 }

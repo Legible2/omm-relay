@@ -5,7 +5,7 @@
 	"main": "server.js",
 	"scripts": {
 		"start": "node server.js",
-		"hash": "node -e \"require('fs').writeFileSync('password-hash.txt', require('./server.js').hashPassword(require('./config.json').password) + '\\n')\"",
+		"hash": "node hash.js",
 		"test": "node --test"
 	},
 	"engines": {

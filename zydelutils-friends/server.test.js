@@ -2,52 +2,117 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { WebSocket } = require('ws');
-const { startRelay, hashPassword } = require('./server.js');
+const crypto = require('node:crypto');
+const { startRelay, hashPassword, hashAdmin, serverId } = require('./server.js');
+const { signedText } = require('./list.js');
 
 const ALICE = '00000000-0000-0000-0000-00000000000a';
 const BOB = '00000000-0000-0000-0000-00000000000b';
+const CAROL = '00000000-0000-0000-0000-00000000000c';
+const BOSS = '00000000-0000-0000-0000-0000000000ad';
 const PASSWORD = 'pässword 1';
+const DAVE = '00000000-0000-0000-0000-0000000000ff';
+const PLAYERS = [{ id: ALICE, name: 'Alice' }, { id: BOB, name: 'Bob' }, { id: CAROL, name: 'Carol' }];
+
+const rsa = () => crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const MOJANG = rsa();
+const BOSS_KEYS = rsa();
+
+// Stands in for Mojang: knows who has proven which server ID, and what the accounts are called.
+function mojang() {
+	const joined = new Map();
+	const names = new Map([[BOSS, 'Boss'], ...PLAYERS.map(({ id, name }) => [id, name])]);
+	return {
+		joined, names,
+		async hasJoined(name, id) {
+			const account = joined.get(id);
+			return account?.name === name ? account : null;
+		},
+		nameOf: async (id) => names.get(id) ?? null,
+		certificateKeys: async () => [MOJANG.publicKey],
+	};
+}
+
+function signedList(players, { guests = [], version = Date.now(), admin = BOSS, keys = BOSS_KEYS, certifier = MOJANG, keyExpiresAt = Date.now() + 1e8 } = {}) {
+	const key = keys.publicKey.export({ format: 'der', type: 'spki' });
+	const owner = Buffer.alloc(24);
+	owner.write(admin.replaceAll('-', ''), 'hex');
+	owner.writeBigInt64BE(BigInt(keyExpiresAt), 16);
+	return {
+		version, players, guests, admin, key: key.toString('base64'), keyExpiresAt,
+		keySignature: crypto.sign('sha1', Buffer.concat([owner, key]), certifier.privateKey).toString('base64'),
+		signature: crypto.sign('sha256', Buffer.from(signedText({ version, players, guests })), keys.privateKey).toString('base64'),
+	};
+}
+const EVERYONE = signedList(PLAYERS);
 
 async function relay(t, options = {}) {
-	const running = startRelay({ passwordHash: hashPassword(PASSWORD), port: 0, ...options });
+	const accounts = options.mojang ?? mojang();
+	const running = startRelay({ passwordHash: hashPassword(PASSWORD), adminHash: hashAdmin('Boss'), port: 0, mojang: accounts, ...options });
 	await once(running.server, 'listening');
 	t.after(() => running.stop());
-	return `ws://localhost:${running.server.address().port}`;
+	const url = `ws://localhost:${running.server.address().port}`;
+	joinedAt.set(url, accounts.joined);
+	return url;
 }
+const joinedAt = new Map();
 
 function dial(url, password, options = {}) {
 	const headers = password === undefined ? {} : { Authorization: 'Bearer ' + Buffer.from(password).toString('base64') };
 	return new WebSocket(url, { headers, ...options });
 }
 
-// A friend that keeps everything it receives; next() returns the messages in order.
-async function join(url, uuid, name, options) {
+// A connection that keeps everything it receives; next() returns the messages in order.
+async function connect(url, options) {
 	const socket = dial(url, PASSWORD, options);
 	const inbox = [];
 	const waiting = [];
 	socket.on('message', (data) => {
 		const message = JSON.parse(data);
+		if (socket.quiet && message.type === 'access') return;
 		if (waiting.length) waiting.shift()(message);
 		else inbox.push(message);
 	});
 	await once(socket, 'open');
-	const friend = {
+	return {
 		socket,
 		inbox,
 		send: (message) => socket.send(typeof message === 'string' ? message : JSON.stringify(message)),
 		next: () => inbox.length ? Promise.resolve(inbox.shift()) : new Promise((resolve) => waiting.push(resolve)),
 	};
-	if (uuid) friend.send({ type: 'hello', uuid, name });
+}
+
+// Logs in the way the mod does, and returns what the relay says about it as "access".
+async function login(url, id, name, { list, build, ...options } = {}) {
+	const player = await connect(url, options);
+	const { type, challenge } = await player.next();
+	assert.equal(type, 'challenge');
+	joinedAt.get(url).set(serverId(challenge), { id, name });
+	player.send({ type: 'login', name, list, build });
+	player.access = await player.next();
+	return player;
+}
+
+// A friend who is on the list.
+async function join(url, uuid, name, options) {
+	const friend = await login(url, uuid, name, { list: EVERYONE, ...options });
+	assert.equal(friend.access.allowed, true);
+	friend.socket.quiet = true;
+	friend.send({ type: 'hello', uuid });
 	return friend;
 }
+
+const LISTED = ['friends', 'inventories', 'chests', 'kills', 'log', 'emotes'];
+const friends = (...people) => ({ type: 'friends', friends: people.map(([uuid, name, parts = LISTED]) => ({ uuid, name, parts })) });
+const namesIn = (message) => message.friends.map((friend) => friend.name);
 
 async function aliceAndBob(t, options) {
 	const url = await relay(t, options);
 	const alice = await join(url, ALICE, 'Alice');
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [], names: [] });
+	assert.deepEqual(await alice.next(), friends());
 	const bob = await join(url, BOB, 'Bob');
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [BOB], names: ['Bob'] });
-	assert.deepEqual(await bob.next(), { type: 'friends', uuids: [ALICE], names: ['Alice'] });
+	assert.deepEqual(await alice.next(), friends([BOB, 'Bob']));
+	assert.deepEqual(await bob.next(), friends([ALICE, 'Alice']));
 	return { url, alice, bob };
 }
 
@@ -68,6 +133,7 @@ test('refuses the password hash itself, since that one is public', async (t) => 
 test('will not start without a password', () => {
 	assert.throws(() => hashPassword(''), /password/);
 	assert.throws(() => startRelay({ passwordHash: '', port: 0 }), /password/);
+	assert.throws(() => startRelay({ passwordHash: hashPassword(PASSWORD), port: 0 }), /admin/);
 });
 
 test('chat reaches everyone, and only the sender gets the id back', async (t) => {
@@ -95,13 +161,13 @@ test('a new hello replaces the old identity', async (t) => {
 	const { alice, bob } = await aliceAndBob(t);
 	const offline = '00000000-0000-3000-8000-0000000000bb';
 	bob.send({ type: 'hello', uuid: offline, name: 'Bob' });
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [offline], names: ['Bob'] });
+	assert.deepEqual(await alice.next(), friends([offline, 'Bob']));
 });
 
 test('friends are told when someone leaves', async (t) => {
 	const { alice, bob } = await aliceAndBob(t);
 	bob.socket.close();
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [], names: [] });
+	assert.deepEqual(await alice.next(), friends());
 });
 
 test('a connection that stops answering is dropped', async (t) => {
@@ -109,18 +175,18 @@ test('a connection that stops answering is dropped', async (t) => {
 	const alice = await join(url, ALICE, 'Alice');
 	await alice.next();
 	await join(url, BOB, 'Bob', { autoPong: false });
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [BOB], names: ['Bob'] });
-	assert.deepEqual(await alice.next(), { type: 'friends', uuids: [], names: [] });
+	assert.deepEqual(await alice.next(), friends([BOB, 'Bob']));
+	assert.deepEqual(await alice.next(), friends());
 	assert.equal(alice.socket.readyState, WebSocket.OPEN);
 });
 
 test('ignores junk and anyone who has not said hello', async (t) => {
 	const { url, alice, bob } = await aliceAndBob(t);
-	const stranger = await join(url);
+	const stranger = await connect(url);
 	stranger.send({ type: 'chat', id: 1, text: 'who am I' });
 	for (const junk of ['not json', 'null', '[]', '5', { type: 'chat', text: 5 }, { type: 'chat', text: '' },
 		{ type: 'ping', dimension: 'a', x: 'b', y: 0, z: 0, color: 0 }, { type: 'ping', dimension: 'a', x: 0, y: 0, z: 0, color: -1 },
-		{ type: 'hello', uuid: 'x', name: 'Bob' }, { type: 'hello', uuid: ALICE, name: 'two words' }, { type: 'hello', uuid: ALICE }, { type: 'nope' },
+		{ type: 'hello', uuid: 'x', name: 'Bob' }, { type: 'hello', name: 'Bob' }, { type: 'nope' }, { type: 'login', name: 'Bob' }, { type: 'list', list: EVERYONE }, { type: 'scare', id: BOB }, { type: 'scared' },
 		{ type: 'view', name: 5 }, { type: 'inventory', slots: 'x', held: 0 }, { type: 'inventory', slots: [], held: 0 }, { type: 'inventory', slots: {}, held: 9 },
 		{ type: 'share' }, { type: 'share', data: null }, { type: 'share', data: 'x' }]) {
 		alice.send(junk);
@@ -134,7 +200,7 @@ const ITEMS = { 0: { id: 'minecraft:stone', count: 3 }, 40: null };
 
 test('an inventory goes only to the friends looking at it', async (t) => {
 	const { url, alice, bob } = await aliceAndBob(t);
-	const carol = await join(url, '00000000-0000-0000-0000-00000000000c', 'Carol');
+	const carol = await join(url, CAROL, 'Carol');
 	for (const friend of [alice, bob, carol]) await friend.next();
 
 	alice.send({ type: 'view', name: 'Bob' });
@@ -154,7 +220,7 @@ test('an inventory goes only to the friends looking at it', async (t) => {
 
 test('a friend is told until the last one stops looking, also when that one leaves', async (t) => {
 	const { url, alice, bob } = await aliceAndBob(t);
-	const carol = await join(url, '00000000-0000-0000-0000-00000000000c', 'Carol');
+	const carol = await join(url, CAROL, 'Carol');
 	await bob.next();
 	alice.send({ type: 'view', name: 'Bob' });
 	assert.deepEqual(await bob.next(), { type: 'viewed', on: true });
@@ -190,7 +256,7 @@ test('a full inventory of big items fits', async (t) => {
 
 test('shared data goes to everyone else, or only to the friend it names', async (t) => {
 	const { url, alice, bob } = await aliceAndBob(t);
-	const carol = await join(url, '00000000-0000-0000-0000-00000000000c', 'Carol');
+	const carol = await join(url, CAROL, 'Carol');
 	for (const friend of [alice, bob, carol]) await friend.next();
 
 	alice.send({ type: 'share', from: 'Carol', data: { kind: 'chests', chests: [1] } });
@@ -203,4 +269,292 @@ test('shared data goes to everyone else, or only to the friend it names', async 
 	alice.send({ type: 'chat', id: 1, text: 'done' });
 	assert.equal((await bob.next()).text, 'done');
 	assert.equal((await alice.next()).text, 'done');
+});
+
+// What the admin chooses for players who are not whitelisted
+
+const USUAL = {
+	friends: 'fake', chat: 'fake', pings: 'fake', inventories: 'fake', chests: 'fake', kills: 'fake', log: 'fake', map: 'fake', emotes: 'off', rally: 'real',
+};
+const PLACE = { server: 'play.example.net', world: 'one', dimension: 'minecraft:overworld', x: 1, y: 2, z: -3, color: 0x55ccff };
+
+/** Alice, Bob and the admin, and Dave with these choices. Whatever they got so far is gone. */
+async function withDave(t, choices) {
+	const guests = [{ id: DAVE, name: 'Dave', choices }];
+	const { url, alice, bob } = await aliceAndBob(t);
+	const dave = await login(url, DAVE, 'Dave', { list: signedList(PLAYERS, { guests, version: Date.now() + 1000 }) });
+	dave.send({ type: 'hello', uuid: DAVE });
+	const everyone = { alice, bob, dave };
+	await heard(everyone);
+	return { url, everyone, ...everyone };
+}
+
+/** What each of them hears until the relay has answered all they sent. */
+async function heard(everyone) {
+	for (const { socket } of Object.values(everyone)) {
+		socket.ping();
+		await once(socket, 'pong');
+	}
+	for (const { socket } of Object.values(everyone)) { // now also what the last ones caused for the first ones
+		socket.ping();
+		await once(socket, 'pong');
+	}
+	return Object.fromEntries(Object.entries(everyone).map(([name, { inbox }]) => [name, inbox.splice(0)]));
+}
+
+const EXAMPLES = {
+	friends: { type: 'share', data: { kind: 'where', where: { x: 1 } } },
+	chat: { type: 'chat', id: 1, text: 'hi' },
+	pings: { type: 'ping', dimension: 'minecraft:overworld', x: 1, y: 2, z: 3, color: 5 },
+	inventories: { type: 'share', data: { kind: 'status', status: {} } },
+	chests: { type: 'share', data: { kind: 'chests', chests: [] } },
+	kills: { type: 'share', data: { kind: 'kills', kills: [] } },
+	log: { type: 'share', data: { kind: 'said', said: [] } },
+	emotes: { type: 'share', data: { kind: 'emote', emote: {} } },
+	rally: { type: 'share', data: { kind: 'rally', rally: PLACE } },
+};
+
+for (const real of [...Object.keys(EXAMPLES), 'map']) {
+	test(`someone with only "${real}" real gets and gives that and nothing else`, async (t) => {
+		const { everyone, alice, dave } = await withDave(t, { rally: 'off', [real]: 'real' });
+		for (const [part, example] of Object.entries(EXAMPLES)) {
+			alice.send(example);
+			const fromAlice = await heard(everyone);
+			assert.equal(fromAlice.bob.length, 1, part + ' to Bob');
+			assert.equal(fromAlice.dave.length, part === real ? 1 : 0, part + ' to Dave');
+			dave.send(example);
+			const fromDave = await heard(everyone);
+			assert.equal(fromDave.alice.length, part === real ? 1 : 0, part + ' from Dave');
+			assert.equal(fromDave.bob.length, part === real ? 1 : 0, part + ' from Dave');
+		}
+		alice.send({ type: 'hello', uuid: ALICE });
+		const lists = await heard(everyone);
+		const parts = LISTED.includes(real) ? [real] : null;
+		assert.deepEqual(lists.alice.at(-1), friends([BOB, 'Bob'], ...parts ? [[DAVE, 'Dave', parts]] : []));
+		assert.deepEqual(lists.dave.at(-1), parts ? friends([ALICE, 'Alice', parts], [BOB, 'Bob', parts]) : friends());
+	});
+}
+
+test('everyone sees a rally, whitelisted or not, unless the admin switched it off', async (t) => {
+	const { url, everyone, alice, dave } = await withDave(t, { chat: 'real' });
+	const eve = await login(url, '00000000-0000-0000-0000-0000000000ee', 'Eve');
+	eve.send({ type: 'hello', uuid: '00000000-0000-0000-0000-0000000000ee' });
+	const all = { ...everyone, eve };
+	await heard(all);
+	const expected = (from) => [{ type: 'share', from, data: { kind: 'rally', rally: PLACE } }];
+	alice.send({ type: 'share', data: { kind: 'rally', rally: { ...PLACE, health: 5, more: 'x' } } });
+	assert.deepEqual(await heard(all), { alice: [], bob: expected('Alice'), dave: expected('Alice'), eve: expected('Alice') });
+	eve.send({ type: 'share', data: { kind: 'rally', rally: PLACE } });
+	assert.deepEqual(await heard(all), { alice: expected('Eve'), bob: expected('Eve'), dave: expected('Eve'), eve: [] });
+	eve.send({ type: 'share', data: { kind: 'rally', rally: PLACE } });
+	assert.deepEqual((await heard(all)).bob, [], 'too soon after the last one');
+	const broken = [null, 5, {}, { ...PLACE, x: 1.5 }, { ...PLACE, y: 1e9 }, { ...PLACE, z: '3' }, { ...PLACE, world: undefined }, { ...PLACE, world: 'x'.repeat(300) },
+		{ ...PLACE, server: 7 }, { ...PLACE, dimension: null }, { ...PLACE, color: -1 }, { ...PLACE, color: undefined }];
+	for (const rally of broken) dave.send({ type: 'share', data: { kind: 'rally', rally } });
+	assert.deepEqual((await heard(all)).bob, []);
+	dave.send({ type: 'share', data: { kind: 'rally', rally: { ...PLACE, server: undefined } } });
+	assert.equal((await heard(all)).bob.length, 1);
+});
+
+test('what the admin chooses counts at once, and goes away when someone is whitelisted', async (t) => {
+	const { url, everyone, alice, dave } = await withDave(t, {});
+	const admin = await boss(url);
+	assert.deepEqual(admin.access.list.guests, [{ id: DAVE, name: 'Dave', choices: {} }]);
+	admin.socket.quiet = true;
+	const version = admin.access.list.version;
+	const choose = async (step, choices, players = PLAYERS) => {
+		admin.send({ type: 'list', list: { version: version + step, players, guests: choices ? [{ id: DAVE, name: 'Dave', choices }] : [] } });
+		await heard({ admin });
+		return heard(everyone);
+	};
+
+	const first = await choose(1, { inventories: 'real', chat: 'off' });
+	assert.deepEqual(first.dave[0], { type: 'access', allowed: false, admin: false, choices: { ...USUAL, inventories: 'real', chat: 'off' } });
+	assert.deepEqual(first.dave[1], friends([ALICE, 'Alice', ['inventories']], [BOB, 'Bob', ['inventories']]));
+	dave.send({ type: 'view', name: 'Alice' });
+	assert.deepEqual((await heard(everyone)).alice, [{ type: 'viewed', on: true }]);
+	alice.send({ type: 'inventory', slots: {}, held: 1 });
+	assert.equal((await heard(everyone)).dave.length, 1);
+
+	const second = await choose(2, { inventories: 'fake' });
+	assert.deepEqual(second.alice.at(-1), { type: 'viewed', on: false });
+	assert.deepEqual(second.dave, [{ type: 'access', allowed: false, admin: false, choices: USUAL }, friends()]);
+	alice.send({ type: 'inventory', slots: {}, held: 2 });
+	assert.deepEqual((await heard(everyone)).dave, []);
+
+	const third = await choose(3, null, [...PLAYERS, { id: DAVE, name: 'Dave' }]);
+	assert.equal(third.dave[0].allowed, true);
+	assert.equal(third.dave[0].choices, undefined);
+	assert.deepEqual(third.dave[1], friends([ALICE, 'Alice'], [BOB, 'Bob']));
+	const fourth = await choose(4, null);
+	assert.deepEqual(fourth.dave[0].choices, USUAL);
+	assert.equal(fourth.dave[0].list, undefined);
+});
+
+test('a relay that forgot the list also gets the choices back from a friend', async (t) => {
+	const url = await relay(t);
+	await login(url, ALICE, 'Alice', { list: signedList(PLAYERS, { guests: [{ id: DAVE, name: 'Dave', choices: { rally: 'off', kills: 'real', chat: 'real' } }] }) });
+	const dave = await login(url, DAVE, 'Dave');
+	assert.deepEqual(dave.access.choices, { ...USUAL, rally: 'off', kills: 'real', chat: 'real' });
+});
+
+// Who may use the mod
+
+const boss = (url, options) => login(url, BOSS, 'Boss', options);
+
+test('a login that Mojang does not know is refused, and so is one while Mojang is down', async (t) => {
+	const url = await relay(t);
+	const liar = await connect(url);
+	await liar.next();
+	liar.send({ type: 'login', name: 'Boss', list: EVERYONE });
+	assert.equal((await liar.next()).type, 'loginFailed');
+
+	const down = await relay(t, { mojang: { ...mojang(), hasJoined: async () => { throw new Error('down'); } } });
+	const player = await login(down, ALICE, 'Alice');
+	assert.equal(player.access.type, 'loginFailed');
+	assert.match(player.access.reason, /reached/);
+});
+
+test('someone who is not on the list hears nothing, is not seen, and still gets answers', async (t) => {
+	const { url, alice } = await aliceAndBob(t);
+	const stranger = await login(url, DAVE, 'Dave', { list: EVERYONE });
+	assert.deepEqual(stranger.access, { type: 'access', allowed: false, admin: false, choices: USUAL });
+	stranger.send({ type: 'hello', uuid: ALICE, name: 'Boss' });
+	assert.deepEqual(await stranger.next(), friends());
+	assert.deepEqual(await alice.next(), friends([BOB, 'Bob']));
+	stranger.send({ type: 'chat', id: 1, text: 'let me in' });
+	stranger.send({ type: 'share', data: { kind: 'chests' } });
+	stranger.send({ type: 'share', data: { kind: 'something new' } });
+	stranger.send({ type: 'view', name: 'Alice' });
+	alice.send({ type: 'chat', id: 2, text: 'secret' });
+	alice.send({ type: 'share', data: { kind: 'something new' } });
+	assert.equal((await alice.next()).text, 'secret');
+	stranger.send({ type: 'hello', uuid: ALICE });
+	assert.deepEqual(await stranger.next(), friends());
+	assert.deepEqual(stranger.inbox, []);
+});
+
+test('the name is the one of the account, whatever the hello says', async (t) => {
+	const { alice, bob } = await aliceAndBob(t);
+	bob.send({ type: 'hello', uuid: BOB, name: 'Boss' });
+	assert.deepEqual(namesIn(await alice.next()), ['Bob']);
+});
+
+test('without a list only the admin gets in, and adding and removing works at once', async (t) => {
+	const url = await relay(t);
+	const alice = await login(url, ALICE, 'Alice', { build: '0123456789abcdef' });
+	assert.equal(alice.access.allowed, null);
+	const admin = await boss(url);
+	assert.equal(admin.access.allowed, true);
+	assert.equal(admin.access.admin, true);
+	const [waiting] = admin.access.waiting;
+	assert.deepEqual({ ...waiting, seenAt: 0 }, { id: ALICE, name: 'Alice', build: '0123456789abcdef', seenAt: 0, online: true });
+	admin.socket.quiet = true;
+
+	admin.send({ type: 'hello', uuid: BOSS });
+	await admin.next();
+	admin.send({ type: 'list', list: { version: 5, players: [{ id: ALICE, name: 'Alice' }] } });
+	const added = await alice.next();
+	assert.equal(added.allowed, true);
+	assert.deepEqual(added.list.players, [{ id: ALICE, name: 'Alice' }]);
+	assert.deepEqual(namesIn(await admin.next()), []);
+	alice.send({ type: 'hello', uuid: ALICE });
+	assert.deepEqual(namesIn(await admin.next()), ['Alice']);
+	assert.deepEqual(namesIn(await alice.next()), ['Boss']);
+
+	admin.send({ type: 'list', list: { version: 6, players: [] } });
+	assert.deepEqual(namesIn(await admin.next()), []);
+	assert.equal((await alice.next()).allowed, false);
+	assert.deepEqual(namesIn(await alice.next()), []);
+	alice.send({ type: 'chat', id: 1, text: 'still here?' });
+	admin.send({ type: 'chat', id: 2, text: 'gone' });
+	assert.equal((await admin.next()).text, 'gone');
+	assert.deepEqual(alice.inbox, []);
+});
+
+test('nobody but the admin can change the list', async (t) => {
+	const url = await relay(t);
+	const thief = { id: '00000000-0000-0000-0000-0000000000ff', name: 'Thief' };
+	const own = rsa();
+	const later = { version: Date.now() + 1000 };
+	const forged = {
+		'own keys': signedList([thief], { ...later, keys: own, certifier: own }),
+		'own account': signedList([thief], { ...later, admin: thief.id, keys: own }),
+		'changed players': { ...signedList(PLAYERS, later), players: [...PLAYERS, thief] },
+		'another account in it': { ...signedList([thief], { ...later, admin: thief.id, keys: own }), admin: BOSS },
+		'changed choices': { ...signedList([], { ...later, guests: [{ id: thief.id, name: 'Thief', choices: { map: 'real' } }] }), guests: [{ id: thief.id, name: 'Thief', choices: { chat: 'real' } }] },
+		'an added choice': { ...signedList([], later), guests: [{ id: thief.id, name: 'Thief', choices: { chat: 'real' } }] },
+		'an unknown choice': signedList([], { ...later, guests: [{ id: thief.id, name: 'Thief', choices: { emotes: 'fake' } }] }),
+		'an unknown part': signedList([], { ...later, guests: [{ id: thief.id, name: 'Thief', choices: { toString: 'real' } }] }),
+		'no signature': { version: later.version, players: [thief] },
+		'a key that ran out': signedList([thief], { ...later, keyExpiresAt: Date.now() - 1000 }),
+		'the far future': signedList([thief], { version: Date.now() + 1e12, keyExpiresAt: Date.now() + 1e13 }),
+		'nonsense': { version: 1, players: [{ id: 'x', name: 5 }], admin: 7 },
+	};
+	const accounts = mojang();
+	accounts.names.set(thief.id, 'Thief');
+	const other = await relay(t, { mojang: accounts });
+	for (const [how, list] of Object.entries(forged)) {
+		for (const target of [url, other]) {
+			const player = await login(target, thief.id, thief.name, { list });
+			assert.equal(player.access.allowed, null, how);
+			player.send({ type: 'list', list });
+			player.send({ type: 'hello', uuid: thief.id });
+			assert.equal((await player.next()).allowed, null, how);
+			player.socket.close();
+		}
+	}
+});
+
+test('a relay that forgot the list gets it back from a friend, and the newest one counts', async (t) => {
+	const url = await relay(t);
+	const old = signedList([...PLAYERS], { version: 1000 });
+	const newer = signedList([{ id: ALICE, name: 'Alice' }], { version: 2000 });
+	const bob = await login(url, BOB, 'Bob', { list: old });
+	assert.equal(bob.access.allowed, true);
+	const alice = await login(url, ALICE, 'Alice', { list: newer });
+	assert.equal(alice.access.allowed, true);
+	assert.equal((await bob.next()).allowed, false);
+	const again = await login(url, BOB, 'Bob', { list: old });
+	assert.equal(again.access.allowed, false);
+});
+
+test('the admin still hears of strangers who left', async (t) => {
+	const url = await relay(t);
+	const stranger = await login(url, CAROL, 'Carol', { build: 'not a build' });
+	stranger.socket.close();
+	await once(stranger.socket, 'close');
+	const admin = await boss(url);
+	assert.equal(admin.access.waiting.length, 1);
+	assert.equal(admin.access.waiting[0].online, false);
+	assert.equal(admin.access.waiting[0].build, undefined);
+});
+
+test('a jump scare comes only from the admin and only to strangers, and is answered once', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const stranger = await login(url, DAVE, 'Stranger');
+	const admin = await boss(url);
+	admin.socket.quiet = true;
+	alice.send({ type: 'scare', id: '00000000-0000-0000-0000-0000000000ff' });
+	stranger.send({ type: 'scared' });
+	admin.send({ type: 'scare', id: BOB });
+	admin.send({ type: 'scare', id: '00000000-0000-0000-0000-0000000000ff' });
+	assert.deepEqual(await stranger.next(), { type: 'scare' });
+	stranger.send({ type: 'scared' });
+	stranger.send({ type: 'scared' });
+	assert.deepEqual(await admin.next(), { type: 'scared', name: 'Stranger' });
+	stranger.send({ type: 'hello', uuid: ALICE });
+	assert.deepEqual(await stranger.next(), friends());
+	assert.deepEqual([admin.inbox, stranger.inbox], [[], []]);
+});
+
+test('an old version is told once that it is too old', async (t) => {
+	const url = await relay(t);
+	const old = await connect(url);
+	await old.next();
+	old.send({ type: 'hello', uuid: ALICE, name: 'Alice' });
+	assert.match((await old.next()).text, /too old/);
+	assert.deepEqual(await old.next(), { type: 'friends', uuids: [], names: [] });
+	old.send({ type: 'hello', uuid: ALICE, name: 'Alice' });
+	assert.deepEqual(await old.next(), { type: 'friends', uuids: [], names: [] });
 });
