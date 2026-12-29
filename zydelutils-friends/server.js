@@ -38,7 +38,7 @@ const SHARED = new Map(Object.entries({
 const LISTED = ['friends', 'pings', 'inventories', 'chests', 'kills', 'log', 'emotes'];
 // The same, but told apart from the others, because versions before 1.10.0 can't read a list with these in it.
 const LISTED_LATER = ['games', 'leaderboard'];
-// What whitelisted players only get if the admin switched it on for them. They have everything else.
+// What whitelisted players only get once the admin switched it on for them. They have everything else until the admin changes it.
 const FOR_WHITELISTED = ['games', 'leaderboard'];
 
 function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang = require('./mojang.js') }) {
@@ -158,8 +158,7 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		const account = accounts.get(socket);
 		if (isAdmin(account)) return 'real';
 		const chosen = list?.guests.find((guest) => guest.id === account.id)?.choices ?? {};
-		if (isAllowed(socket) && !FOR_WHITELISTED.includes(part)) return 'real';
-		return chosen[part] ?? PARTS[part][0];
+		return chosen[part] ?? (isAllowed(socket) && !FOR_WHITELISTED.includes(part) ? 'real' : PARTS[part][0]);
 	}
 
 	function has(socket, part) {
@@ -180,7 +179,10 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		const access = { type: 'access', allowed, admin: isAdmin(account) };
 		if (allowed && list) access.list = list;
 		if (allowed !== null) access.choices = Object.fromEntries(Object.keys(PARTS).map((part) => [part, choice(socket, part)]));
-		if (access.admin) access.waiting = waiting();
+		if (access.admin) {
+			access.waiting = waiting();
+			access.online = [...new Set([...accounts.values()].map(({ id }) => id))];
+		}
 		send(socket, access);
 	}
 
@@ -227,10 +229,10 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			return;
 		}
 		if (message.type === 'scare') {
-			// Only the admin can send one, and only to players who are not on the list.
+			// Only the admin can send one, whitelisted or not.
 			if (!account || !isAdmin(account)) return;
-			for (const [other, { id }] of accounts) {
-				if (id !== message.id || isAllowed(other)) continue;
+			for (const [other, target] of accounts) {
+				if (target.id !== message.id || isAdmin(target)) continue;
 				other.scare = true;
 				send(other, { type: 'scare' });
 			}

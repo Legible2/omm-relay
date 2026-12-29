@@ -7,10 +7,10 @@ const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const NAME = /^[^\s\p{C}§]{1,32}$/u;
 const MAX_PLAYERS = 1000;
 
-// What the admin can choose for each player who is not whitelisted. The first one counts if they chose nothing.
+// What the admin can choose for each player. The first one counts for whoever is not whitelisted if the admin chose nothing.
 // "real" is what whitelisted players have: they get this part from the others, and the others get theirs.
-// For whitelisted players the admin can choose only about the games and the leaderboard. That is in "guests" as well,
-// so the copies of the list that older versions of the mod keep have it too.
+// Whitelisted players have "real" for everything but the games and the leaderboard then. What the admin chose for them is
+// in "guests" as well, so the copies of the list that older versions of the mod keep have it too.
 const PARTS = {
 	friends: ['off', 'real', 'fake'],
 	chat: ['off', 'real', 'fake'],

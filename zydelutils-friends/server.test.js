@@ -393,9 +393,14 @@ test('the admin switches the games and the leaderboard on for whitelisted player
 	assert.deepEqual(await hear(alice, totals, 'totals'), ['admin']);
 	assert.deepEqual(await hear(alice, EXAMPLES.games, 'game'), ['admin'], 'as usual again');
 	const chosen = await choose({ friends: 'off', kills: 'fake' });
-	assert.equal(chosen.bob[0].choices.friends, 'real', 'nothing else counts for whitelisted players');
-	assert.equal(chosen.bob[0].choices.kills, 'real');
-	assert.equal(chosen.bob[0].choices.games, 'off');
+	assert.deepEqual([chosen.bob[0].allowed, chosen.bob[0].choices.friends, chosen.bob[0].choices.kills], [true, 'off', 'fake'], 'he stays whitelisted');
+	assert.deepEqual([chosen.bob[0].choices.chests, chosen.bob[0].choices.rally, chosen.bob[0].choices.games], ['real', 'real', 'off'], 'the rest is as usual');
+	assert.deepEqual(chosen.alice[1], friends([BOB, 'Bob', LISTED.filter((part) => !['friends', 'kills'].includes(part))], [BOSS, 'Boss', LISTED, ['games']]));
+	assert.deepEqual(await hear(alice, EXAMPLES.friends, 'where'), ['admin']);
+	assert.deepEqual(await hear(bob, EXAMPLES.friends, 'where'), [], 'nor does he give it');
+	assert.deepEqual(await hear(alice, EXAMPLES.chests, 'chests'), ['bob', 'admin']);
+	await choose({});
+	assert.deepEqual(await hear(alice, EXAMPLES.friends, 'where'), ['bob', 'admin'], 'and back');
 });
 
 test('a relay that forgot the list still knows what whitelisted players get', async (t) => {
@@ -648,14 +653,14 @@ test('the admin still hears of strangers who left', async (t) => {
 	assert.equal(admin.access.waiting[0].build, undefined);
 });
 
-test('a jump scare comes only from the admin and only to strangers, and is answered once', async (t) => {
+test('a jump scare comes only from the admin, to anyone else, and is answered once', async (t) => {
 	const { url, alice, bob } = await aliceAndBob(t);
 	const stranger = await login(url, DAVE, 'Stranger');
 	const admin = await boss(url);
 	admin.socket.quiet = true;
 	alice.send({ type: 'scare', id: '00000000-0000-0000-0000-0000000000ff' });
 	stranger.send({ type: 'scared' });
-	admin.send({ type: 'scare', id: BOB });
+	admin.send({ type: 'scare', id: BOSS });
 	admin.send({ type: 'scare', id: '00000000-0000-0000-0000-0000000000ff' });
 	assert.deepEqual(await stranger.next(), { type: 'scare' });
 	stranger.send({ type: 'scared' });
@@ -664,6 +669,21 @@ test('a jump scare comes only from the admin and only to strangers, and is answe
 	stranger.send({ type: 'hello', uuid: ALICE });
 	assert.deepEqual(await stranger.next(), friends());
 	assert.deepEqual([admin.inbox, stranger.inbox], [[], []]);
+
+	await heard({ alice, bob }); // that a stranger said hello
+	alice.send({ type: 'scare', id: BOB });
+	admin.send({ type: 'scare', id: BOB });
+	assert.deepEqual(await bob.next(), { type: 'scare' }, 'whitelisted players as well');
+	bob.send({ type: 'scared' });
+	assert.deepEqual(await admin.next(), { type: 'scared', name: 'Bob' });
+	assert.deepEqual([alice.inbox, bob.inbox, stranger.inbox], [[], [], []]);
+});
+
+test('the admin hears who is online, whitelisted or not, and nobody else does', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const admin = await boss(url);
+	assert.deepEqual([...admin.access.online].sort(), [ALICE, BOB, BOSS].sort());
+	assert.deepEqual([alice.access.online, bob.access.online], [undefined, undefined]);
 });
 
 const COMMAND = { id: 5, to: 'Bob', text: '/spawn', admin: BOSS, key: 'k', keyExpiresAt: 9, keySignature: 's', signature: 't' };
