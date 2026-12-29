@@ -24,6 +24,10 @@ const MAX_CHAT_LENGTH = 256;
 const MAX_MESSAGE_BYTES = 1024 * 1024; // enough for an inventory full of shulker boxes
 const MAX_COORDINATE = 30_000_000;
 const RALLY_PAUSE_MS = 2000;
+const MAX_COMMAND_LENGTH = 256;
+const MAX_KEY_LENGTH = 4096;
+// What the mod says about a command that the admin typed for this player.
+const COMMAND_RESULTS = ['ran', 'off', 'late', 'away', 'clock', 'refused'];
 
 // Which part of the mod the things belong to that the mods share with each other. Others are only for whitelisted players.
 const SHARED = new Map(Object.entries({
@@ -83,7 +87,8 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			if (message !== null && typeof message === 'object') receive(socket, message);
 		});
 		socket.challenge = crypto.randomBytes(20).toString('hex');
-		send(socket, { type: 'challenge', challenge: socket.challenge });
+		// With the time the mod knows how far its clock is off, and so how long a command was on its way.
+		send(socket, { type: 'challenge', challenge: socket.challenge, time: Date.now() });
 	}
 
 	function leave(socket) {
@@ -239,6 +244,26 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			}
 			return;
 		}
+		if (message.type === 'command') {
+			// The admin typed a command for a friend. The friend's mod checks the signature, so not even a relay could make one up.
+			if (!account || !isAdmin(account)) return;
+			const command = readCommand(message);
+			if (command === null) return;
+			const friends = [...accounts].filter(([other, { name }]) => name === command.to && !isAdmin(accounts.get(other)) && isAllowed(other));
+			for (const [other] of friends) {
+				other.commands = (other.commands ?? new Set()).add(command.id);
+				send(other, { type: 'command', ...command, time: Date.now() });
+			}
+			if (friends.length === 0) send(socket, { type: 'ran', id: command.id, name: command.to, result: 'gone' });
+			return;
+		}
+		if (message.type === 'ran') {
+			if (!account || !COMMAND_RESULTS.includes(message.result) || !socket.commands?.delete(message.id)) return; // one answer for each
+			for (const [other, admin] of accounts) {
+				if (isAdmin(admin)) send(other, { type: 'ran', id: message.id, name: account.name, result: message.result });
+			}
+			return;
+		}
 		if (message.type === 'list') {
 			if (!account || !isAdmin(account)) return;
 			offerList(message.list, account).then(() => tellAccess(socket));
@@ -383,6 +408,14 @@ function readRally(rally) {
 	if (![world, dimension].every(isShortText) || server !== undefined && !isShortText(server)) return null;
 	if (![x, y, z].every((value) => Number.isInteger(value) && Math.abs(value) <= MAX_COORDINATE) || !isColor(color)) return null;
 	return { kind: 'rally', rally: { server, world, dimension, x, y, z, color } };
+}
+
+/** Returns only what belongs to a command, or null if it is not one. */
+function readCommand({ id, to, text, admin, key, keyExpiresAt, keySignature, signature }) {
+	if (![id, keyExpiresAt].every(Number.isSafeInteger) || !matches(NAME, to) || !matches(UUID, admin)) return null;
+	if (!matches(/^\/[^\p{Cc}§]+$/u, text) || text.length > MAX_COMMAND_LENGTH) return null;
+	if (![key, keySignature, signature].every((value) => typeof value === 'string' && value.length <= MAX_KEY_LENGTH)) return null;
+	return { id, to, text, admin, key, keyExpiresAt, keySignature, signature };
 }
 
 function hash(text) {

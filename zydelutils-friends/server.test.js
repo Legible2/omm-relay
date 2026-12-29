@@ -666,6 +666,54 @@ test('a jump scare comes only from the admin and only to strangers, and is answe
 	assert.deepEqual([admin.inbox, stranger.inbox], [[], []]);
 });
 
+const COMMAND = { id: 5, to: 'Bob', text: '/spawn', admin: BOSS, key: 'k', keyExpiresAt: 9, keySignature: 's', signature: 't' };
+
+test('a command comes only from the admin, goes only to that friend, and is answered once', async (t) => {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const admin = await boss(url);
+	for (const one of [admin, alice, bob]) { one.socket.quiet = true; one.inbox.length = 0; }
+	alice.send({ type: 'command', ...COMMAND });
+	bob.send({ type: 'ran', id: 5, result: 'ran' });
+	admin.send({ type: 'command', ...COMMAND, extra: 'x' });
+	const { time, ...command } = await bob.next();
+	assert.deepEqual(command, { type: 'command', ...COMMAND });
+	assert.ok(Math.abs(Date.now() - time) < 5000);
+	alice.send({ type: 'ran', id: 5, result: 'ran' });
+	bob.send({ type: 'ran', id: 5, result: 'anything' });
+	bob.send({ type: 'ran', id: 5, result: 'off' });
+	bob.send({ type: 'ran', id: 5, result: 'ran' });
+	assert.deepEqual(await admin.next(), { type: 'ran', id: 5, name: 'Bob', result: 'off' });
+	bob.send({ type: 'hello', uuid: BOB });
+	assert.equal((await bob.next()).type, 'friends');
+	const commands = (one) => one.inbox.filter(({ type }) => type === 'command' || type === 'ran');
+	assert.deepEqual([admin, alice, bob].map(commands), [[], [], []]);
+});
+
+test('no command reaches a stranger, someone who left or the admin', async (t) => {
+	const { url } = await aliceAndBob(t);
+	const stranger = await login(url, DAVE, 'Stranger');
+	const admin = await boss(url);
+	admin.socket.quiet = true;
+	admin.inbox.length = 0;
+	for (const to of ['Stranger', 'Carol', 'Boss']) {
+		admin.send({ type: 'command', ...COMMAND, to });
+		assert.deepEqual(await admin.next(), { type: 'ran', id: 5, name: to, result: 'gone' });
+	}
+	assert.deepEqual(stranger.inbox.filter(({ type }) => type === 'command'), []);
+});
+
+test('something that is not a command is dropped', async (t) => {
+	const { url, bob } = await aliceAndBob(t);
+	const admin = await boss(url);
+	bob.socket.quiet = true;
+	const wrong = [{ text: 'hello' }, { text: '/' }, { text: '/a\nb' }, { text: '/' + 'a'.repeat(256) }, { text: 5 }, { id: 'x' }, { to: 'a b' }, { admin: 'x' }, { key: 5 }, { signature: 'x'.repeat(5000) }];
+	for (const change of wrong) admin.send({ type: 'command', ...COMMAND, ...change });
+	admin.send({ type: 'command', ...COMMAND, id: 6 });
+	let next;
+	do next = await bob.next(); while (next.type !== 'command');
+	assert.equal(next.id, 6);
+});
+
 test('an old version is told once that it is too old', async (t) => {
 	const url = await relay(t);
 	const old = await connect(url);
