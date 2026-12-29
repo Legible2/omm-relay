@@ -1,6 +1,8 @@
 // The list of players who may use the mod. The admin signs it with the chat key of their Minecraft account, which
 // Mojang has signed in turn. So a relay that forgot the list, like a free one does after each sleep, can take it back
 // from any friend, and still nobody but the admin can change it.
+// The admin whose name the relay knows is the owner. The owner can make others admins, in a list that only the owner can sign.
+// They can sign the list of players as well.
 const crypto = require('node:crypto');
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -36,10 +38,20 @@ function readList(list) {
 	const players = list.players.map(({ id, name }) => ({ id, name }));
 	const guests = readGuests(list.guests ?? []);
 	if (guests === null) return null;
-	const { version, admin, key, keyExpiresAt, keySignature, signature } = list;
-	return UUID.test(admin) && Number.isSafeInteger(keyExpiresAt) && [key, keySignature, signature].every((value) => typeof value === 'string')
-		? { version, players, guests, admin, key, keyExpiresAt, keySignature, signature }
-		: { version, players, guests };
+	return { version: list.version, players, guests, ...readSignature(list) };
+}
+
+/** Returns only the parts of a list of further admins that belong there, or null if it is not one or nobody signed it. */
+function readAdmins(admins) {
+	const read = readList({ ...admins, guests: [] });
+	if (read?.signature === undefined) return null;
+	const { guests, ...rest } = read;
+	return rest;
+}
+
+function readSignature({ admin, key, keyExpiresAt, keySignature, signature }) {
+	const isWhole = UUID.test(admin) && Number.isSafeInteger(keyExpiresAt) && [key, keySignature, signature].every((value) => typeof value === 'string');
+	return isWhole ? { admin, key, keyExpiresAt, keySignature, signature } : {};
 }
 
 /** Players for whom the admin chose something. */
@@ -58,8 +70,13 @@ function signedText({ version, players, guests }) {
 		...guests.map((guest) => `guest ${guest.id} ${guest.name}${choicesOf(guest)}`)].join('\n');
 }
 
-/** Whether the admin really made this list. Throws if Mojang can't be asked. */
-async function isSignedByAdmin(list, isAdminName, mojang) {
+/** The same for a list of further admins. */
+function signedAdminsText({ version, players }) {
+	return ['zydelutils-admins', version, ...players.map(({ id, name }) => `${id} ${name}`)].join('\n');
+}
+
+/** Whether the account that a list names as its admin really signed this text for it. Throws if Mojang can't be asked. */
+async function isSigned(list, text, mojang) {
 	if (list.signature === undefined || list.version > list.keyExpiresAt) return false;
 	const certificateKeys = await mojang.certificateKeys();
 	try {
@@ -68,12 +85,10 @@ async function isSignedByAdmin(list, isAdminName, mojang) {
 		owner.writeBigInt64BE(BigInt(list.keyExpiresAt), 16);
 		const key = Buffer.from(list.key, 'base64');
 		const certified = certificateKeys.some((mojangKey) => crypto.verify('sha1', Buffer.concat([owner, key]), mojangKey, Buffer.from(list.keySignature, 'base64')));
-		if (!certified || !crypto.verify('sha256', Buffer.from(signedText(list)), { key, format: 'der', type: 'spki' }, Buffer.from(list.signature, 'base64'))) return false;
+		return certified && crypto.verify('sha256', Buffer.from(text), { key, format: 'der', type: 'spki' }, Buffer.from(list.signature, 'base64'));
 	} catch {
 		return false; // not a key at all
 	}
-	const name = await mojang.nameOf(list.admin);
-	return name !== null && isAdminName(name);
 }
 
-module.exports = { PARTS, readList, signedText, isSignedByAdmin };
+module.exports = { PARTS, readList, readAdmins, signedText, signedAdminsText, isSigned };

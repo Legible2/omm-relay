@@ -8,12 +8,15 @@
 // players on the admin's list hear everything from each other, except for the games and the leaderboard, which the
 // admin can switch on for each of them. Anyone else hears only what the admin chose for them, which is nothing but rallies if
 // the admin chose nothing.
+//
+// The admin in admin-hash.txt is the owner. The owner can make others admins too. They can do the same, but only the owner
+// can choose who is an admin, and nobody can do anything to the owner.
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
-const { PARTS, readList, isSignedByAdmin } = require('./list.js');
+const { PARTS, readList, readAdmins, signedText, signedAdminsText, isSigned } = require('./list.js');
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const NAME = /^[^\s\p{C}§]{1,32}$/u;
@@ -52,6 +55,7 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 	const accounts = new Map(); // open connection -> { id, name, build } of the Minecraft account that it proved to have, and which build of the mod it uses
 	const strangers = new Map(); // account id -> { id, name, build, seenAt } of everyone who came without being on the list
 	let list = null; // the newest list of allowed players, null until someone brings it
+	let admins = null; // the newest list of admins besides the owner, null until someone brings it
 	const members = new Map(); // open connection that says hello -> { uuid, name, viewing: the name of the friend whose inventory this one looks at }
 
 	const server = http.createServer((request, response) => {
@@ -125,12 +129,32 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		tellAdmin();
 	}
 
-	async function offerList(offered, account) {
+	/** The base is the version that an admin changed, if this is a change. So two of them can't undo what the other did. Returns whether the list counts now. */
+	async function offerList(offered, account, base) {
+		const newAdmins = await offerAdmins(readAdmins(offered?.admins), account);
 		const read = readList(offered);
-		const isNewer = () => read !== null && (list === null || read.version > list.version);
-		if (!isNewer() || !isAdmin(account) && !(await isSignedByAdmin(read, isAdminName, mojang))) return;
-		if (!isNewer()) return; // another one came in the meantime
-		list = read;
+		const isNewer = () => read !== null && (list === null || read.version > list.version && (base === undefined || base === list.version));
+		const isNew = isNewer() && (isOwner(account) || await isFromAdmin(read, signedText(read), isAdminId)) && isNewer(); // another one may have come in the meantime
+		if (isNew) list = read;
+		if (isNew || newAdmins) listChanged();
+		return isNew;
+	}
+
+	/** Returns whether they count now. */
+	async function offerAdmins(offered, account) {
+		const isNewer = () => offered !== null && (admins === null || offered.version > admins.version);
+		if (!isNewer() || !isOwner(account) && !(await isFromAdmin(offered, signedAdminsText(offered), isOwnerId)) || !isNewer()) return false;
+		admins = offered;
+		// What someone signed who isn't an admin any more doesn't count, so the last one from an admin can come back.
+		if (list?.admin !== undefined && !(await isAdminId(list.admin))) list = null;
+		return true;
+	}
+
+	async function isFromAdmin(signed, text, isRight) {
+		return await isSigned(signed, text, mojang) && isRight(signed.admin);
+	}
+
+	function listChanged() {
 		for (const socket of accounts.keys()) tellAccess(socket);
 		const viewed = new Set([...members.values()].flatMap(({ viewing }) => viewing ?? []));
 		for (const [socket, member] of members) {
@@ -140,12 +164,27 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		viewed.forEach(tellViewed);
 	}
 
-	function isAdminName(name) {
-		return hash(name.toLowerCase()) === adminHash;
+	function isOwner(account) {
+		return hash(account.name.toLowerCase()) === adminHash;
 	}
 
+	async function isOwnerId(id) {
+		const name = await mojang.nameOf(id);
+		return name !== null && isOwner({ name });
+	}
+
+	/** The owner or another admin. */
 	function isAdmin(account) {
-		return isAdminName(account.name);
+		return isOwner(account) || admins !== null && admins.players.some((player) => player.id === account.id);
+	}
+
+	async function isAdminId(id) {
+		return isAdmin({ id, name: '' }) || isOwnerId(id);
+	}
+
+	/** Whether this account may do something to the other one, like a jump scare. The owner may to all, and other admins to whoever is not an admin. */
+	function isAbove(account, other) {
+		return isOwner(account) ? !isOwner(other) : isAdmin(account) && !isAdmin(other);
 	}
 
 	function isAllowed(socket) {
@@ -173,11 +212,13 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		return list === null && socket.broughtList && !isAllowed(socket);
 	}
 
-	function tellAccess(socket) {
+	/** Refused is the version of a change by this admin that came too late. */
+	function tellAccess(socket, refused) {
 		const account = accounts.get(socket);
+		if (!account) return;
 		const allowed = mayBeAllowed(socket) ? null : isAllowed(socket);
-		const access = { type: 'access', allowed, admin: isAdmin(account) };
-		if (allowed && list) access.list = list;
+		const access = { type: 'access', allowed, admin: isAdmin(account), owner: isOwner(account), refused };
+		if (allowed && list) access.list = { ...list, admins: admins ?? undefined };
 		if (allowed !== null) access.choices = Object.fromEntries(Object.keys(PARTS).map((part) => [part, choice(socket, part)]));
 		if (access.admin) {
 			access.waiting = waiting();
@@ -198,7 +239,7 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 	function waiting() {
 		for (const socket of accounts.keys()) remember(socket);
 		const online = new Set([...accounts.values()].map((account) => account.id));
-		return [...strangers.values()].filter((stranger) => !list?.players.some((player) => player.id === stranger.id))
+		return [...strangers.values()].filter((stranger) => !isAdmin(stranger) && !list?.players.some((player) => player.id === stranger.id))
 			.map((stranger) => ({ ...stranger, online: online.has(stranger.id) }));
 	}
 
@@ -229,46 +270,44 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			return;
 		}
 		if (message.type === 'scare') {
-			// Only the admin can send one, whitelisted or not.
+			// Only an admin can send one, whitelisted or not.
 			if (!account || !isAdmin(account)) return;
 			for (const [other, target] of accounts) {
-				if (target.id !== message.id || isAdmin(target)) continue;
-				other.scare = true;
+				if (target.id !== message.id || !isAbove(account, target)) continue;
+				other.scare = account.id;
 				send(other, { type: 'scare' });
 			}
 			return;
 		}
 		if (message.type === 'scared') {
 			if (!account || !socket.scare) return;
-			socket.scare = false; // one answer for each
-			for (const [other, admin] of accounts) {
-				if (isAdmin(admin)) send(other, { type: 'scared', name: account.name });
-			}
+			answer(socket.scare, { type: 'scared', name: account.name });
+			socket.scare = undefined; // one answer for each
 			return;
 		}
 		if (message.type === 'command') {
-			// The admin typed a command for a friend. The friend's mod checks the signature, so not even a relay could make one up.
+			// An admin typed a command for a friend. The friend's mod checks the signature, so not even a relay could make one up.
 			if (!account || !isAdmin(account)) return;
 			const command = readCommand(message);
 			if (command === null) return;
-			const friends = [...accounts].filter(([other, { name }]) => name === command.to && !isAdmin(accounts.get(other)) && isAllowed(other));
+			const friends = [...accounts].filter(([other, { name }]) => name === command.to && isAbove(account, accounts.get(other)) && isAllowed(other));
 			for (const [other] of friends) {
-				other.commands = (other.commands ?? new Set()).add(command.id);
+				other.commands = (other.commands ?? new Map()).set(command.id, account.id);
 				send(other, { type: 'command', ...command, time: Date.now() });
 			}
 			if (friends.length === 0) send(socket, { type: 'ran', id: command.id, name: command.to, result: 'gone' });
 			return;
 		}
 		if (message.type === 'ran') {
-			if (!account || !COMMAND_RESULTS.includes(message.result) || !socket.commands?.delete(message.id)) return; // one answer for each
-			for (const [other, admin] of accounts) {
-				if (isAdmin(admin)) send(other, { type: 'ran', id: message.id, name: account.name, result: message.result });
-			}
+			if (!account || !COMMAND_RESULTS.includes(message.result) || !socket.commands?.has(message.id)) return;
+			answer(socket.commands.get(message.id), { type: 'ran', id: message.id, name: account.name, result: message.result });
+			socket.commands.delete(message.id); // one answer for each
 			return;
 		}
 		if (message.type === 'list') {
 			if (!account || !isAdmin(account)) return;
-			offerList(message.list, account).then(() => tellAccess(socket));
+			offerList(message.list, account, message.base).catch(() => false) // Mojang can't be asked
+				.then((counts) => tellAccess(socket, counts ? undefined : message.list?.version));
 			return;
 		}
 
@@ -326,6 +365,13 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			for (const [other, member] of members) {
 				if (other !== socket && (to === undefined || member.name === to) && mayGet(other)) send(other, { type: 'share', from: sender.name, data });
 			}
+		}
+	}
+
+	/** Tells the admin who did something to someone what became of it. */
+	function answer(admin, message) {
+		for (const [other, { id }] of accounts) {
+			if (id === admin) send(other, message);
 		}
 	}
 

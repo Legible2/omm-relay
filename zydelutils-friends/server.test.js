@@ -4,7 +4,7 @@ const { once } = require('node:events');
 const { WebSocket } = require('ws');
 const crypto = require('node:crypto');
 const { startRelay, hashPassword, hashAdmin, serverId } = require('./server.js');
-const { signedText } = require('./list.js');
+const { signedText, signedAdminsText } = require('./list.js');
 
 const ALICE = '00000000-0000-0000-0000-00000000000a';
 const BOB = '00000000-0000-0000-0000-00000000000b';
@@ -33,17 +33,18 @@ function mojang() {
 	};
 }
 
-function signedList(players, { guests = [], version = Date.now(), admin = BOSS, keys = BOSS_KEYS, certifier = MOJANG, keyExpiresAt = Date.now() + 1e8 } = {}) {
+function signedList(players, { admins, text = signedText, guests = [], version = Date.now(), admin = BOSS, keys = BOSS_KEYS, certifier = MOJANG, keyExpiresAt = Date.now() + 1e8 } = {}) {
 	const key = keys.publicKey.export({ format: 'der', type: 'spki' });
 	const owner = Buffer.alloc(24);
 	owner.write(admin.replaceAll('-', ''), 'hex');
 	owner.writeBigInt64BE(BigInt(keyExpiresAt), 16);
 	return {
-		version, players, guests, admin, key: key.toString('base64'), keyExpiresAt,
+		version, players, guests, admins, admin, key: key.toString('base64'), keyExpiresAt,
 		keySignature: crypto.sign('sha1', Buffer.concat([owner, key]), certifier.privateKey).toString('base64'),
-		signature: crypto.sign('sha256', Buffer.from(signedText({ version, players, guests })), keys.privateKey).toString('base64'),
+		signature: crypto.sign('sha256', Buffer.from(text({ version, players, guests })), keys.privateKey).toString('base64'),
 	};
 }
+const signedAdmins = (players, options) => signedList(players, { ...options, text: signedAdminsText });
 const EVERYONE = signedList(PLAYERS);
 
 async function relay(t, options = {}) {
@@ -462,7 +463,7 @@ test('what the admin chooses counts at once, and goes away when someone is white
 	};
 
 	const first = await choose(1, { inventories: 'real', chat: 'off' });
-	assert.deepEqual(first.dave[0], { type: 'access', allowed: false, admin: false, choices: { ...USUAL, inventories: 'real', chat: 'off' } });
+	assert.deepEqual(first.dave[0], { type: 'access', allowed: false, admin: false, owner: false, choices: { ...USUAL, inventories: 'real', chat: 'off' } });
 	assert.deepEqual(first.dave[1], friends([ALICE, 'Alice', ['inventories']], [BOB, 'Bob', ['inventories']]));
 	dave.send({ type: 'view', name: 'Alice' });
 	assert.deepEqual((await heard(everyone)).alice, [{ type: 'viewed', on: true }]);
@@ -471,7 +472,7 @@ test('what the admin chooses counts at once, and goes away when someone is white
 
 	const second = await choose(2, { inventories: 'fake' });
 	assert.deepEqual(second.alice.at(-1), { type: 'viewed', on: false });
-	assert.deepEqual(second.dave, [{ type: 'access', allowed: false, admin: false, choices: { ...USUAL, inventories: 'fake' } }, friends()]);
+	assert.deepEqual(second.dave, [{ type: 'access', allowed: false, admin: false, owner: false, choices: { ...USUAL, inventories: 'fake' } }, friends()]);
 	alice.send({ type: 'inventory', slots: {}, held: 2 });
 	assert.deepEqual((await heard(everyone)).dave, []);
 
@@ -512,7 +513,7 @@ test('a login that Mojang does not know is refused, and so is one while Mojang i
 test('someone who is not on the list hears nothing, is not seen, and still gets answers', async (t) => {
 	const { url, alice } = await aliceAndBob(t);
 	const stranger = await login(url, DAVE, 'Dave', { list: EVERYONE });
-	assert.deepEqual(stranger.access, { type: 'access', allowed: false, admin: false, choices: USUAL });
+	assert.deepEqual(stranger.access, { type: 'access', allowed: false, admin: false, owner: false, choices: USUAL });
 	stranger.send({ type: 'hello', uuid: ALICE, name: 'Boss' });
 	assert.deepEqual(await stranger.next(), friends());
 	assert.deepEqual(await alice.next(), friends([BOB, 'Bob']));
@@ -743,4 +744,149 @@ test('an old version is told once that it is too old', async (t) => {
 	assert.deepEqual(await old.next(), { type: 'friends', uuids: [], names: [] });
 	old.send({ type: 'hello', uuid: ALICE, name: 'Alice' });
 	assert.deepEqual(await old.next(), { type: 'friends', uuids: [], names: [] });
+});
+
+// More admins than the owner
+
+const BOB_KEYS = rsa();
+const BOB_ADMIN = [{ id: BOB, name: 'Bob' }];
+const isAccess = ({ type }) => type === 'access';
+
+/** The owner, Alice, and Bob whom the owner made an admin. */
+async function withBobAsAdmin(t) {
+	const { url, alice, bob } = await aliceAndBob(t);
+	const owner = await boss(url);
+	const list = signedList(PLAYERS, { version: Date.now() + 1, admins: signedAdmins(BOB_ADMIN) });
+	owner.send({ type: 'list', list, base: EVERYONE.version });
+	while (!owner.access.list?.admins) owner.access = await owner.next();
+	for (const one of [owner, alice, bob]) one.socket.quiet = true;
+	alice.send({ type: 'hello', uuid: ALICE });
+	await until(alice, ({ type }) => type === 'friends');
+	for (const one of [owner, alice, bob]) one.inbox.length = 0;
+	return { url, owner, alice, bob, list };
+}
+
+async function until(player, isIt) {
+	let message;
+	do message = await player.next(); while (!isIt(message));
+	return message;
+}
+
+/** What someone is told about themselves when they change something, or offer a list. */
+async function change(player, list, base) {
+	player.socket.quiet = false;
+	player.inbox.length = 0;
+	player.send({ type: 'list', list, base });
+	let access;
+	do access = await until(player, isAccess); while (access.refused === undefined && access.list?.version !== list.version);
+	return access;
+}
+
+test('the owner makes someone an admin, who then has everything', async (t) => {
+	const { url, list } = await withBobAsAdmin(t);
+	const bob = await login(url, BOB, 'Bob');
+	assert.deepEqual([bob.access.admin, bob.access.owner, bob.access.choices.games, bob.access.choices.leaderboard], [true, false, 'real', 'real']);
+	assert.deepEqual(bob.access.list.admins.players, BOB_ADMIN);
+	assert.ok(bob.access.online.includes(ALICE) && Array.isArray(bob.access.waiting));
+	const alice = await login(url, ALICE, 'Alice');
+	assert.deepEqual([alice.access.admin, alice.access.owner, alice.access.online], [false, false, undefined]);
+	assert.equal(alice.access.list.version, list.version);
+	assert.deepEqual(alice.access.list.admins.players, BOB_ADMIN, 'so their mod can check who a command is from');
+});
+
+test('another admin can change the whitelist, but not who is an admin', async (t) => {
+	const { url, bob, list } = await withBobAsAdmin(t);
+	const mine = { admin: BOB, keys: BOB_KEYS };
+	const without = signedList(PLAYERS.slice(1), { ...mine, version: list.version + 1 });
+	assert.equal((await change(bob, without, list.version)).refused, undefined);
+	assert.equal((await login(url, ALICE, 'Alice')).access.allowed, false);
+	const later = { version: list.version + 1000 };
+	const tries = {
+		'signed by himself': signedAdmins([...BOB_ADMIN, { id: CAROL, name: 'Carol' }], { ...mine, ...later }),
+		'in the name of the owner': { ...signedAdmins([...BOB_ADMIN, { id: CAROL, name: 'Carol' }], { ...mine, ...later }), admin: BOSS },
+		'changed afterwards': { ...signedAdmins(BOB_ADMIN, later), players: [...BOB_ADMIN, { id: CAROL, name: 'Carol' }] },
+		'the list of players instead': signedList([{ id: CAROL, name: 'Carol' }], later),
+		'without a signature': { ...later, players: [{ id: CAROL, name: 'Carol' }] },
+	};
+	let version = without.version;
+	for (const [how, admins] of Object.entries(tries)) {
+		const next = signedList(PLAYERS, { ...mine, version: version + 1, admins });
+		assert.deepEqual((await change(bob, next, version)).list.admins.players, BOB_ADMIN, how);
+		version = next.version;
+	}
+	assert.equal((await login(url, CAROL, 'Carol')).access.admin, false);
+});
+
+test('a list that another admin did not really sign is refused', async (t) => {
+	const { bob, list } = await withBobAsAdmin(t);
+	const version = list.version + 1;
+	const own = rsa();
+	for (const wrong of [{ version, players: [] }, { ...signedList([], { version }), players: BOB_ADMIN }, signedList([], { version, admin: BOB, keys: own, certifier: own })]) {
+		const answer = await change(bob, wrong, list.version);
+		assert.deepEqual([answer.refused, answer.list.version], [version, list.version]);
+	}
+});
+
+test('whoever is not an admin any more has nothing left of it, also after the relay forgot everything', async (t) => {
+	const { url, owner, bob, list } = await withBobAsAdmin(t);
+	const byBob = signedList(PLAYERS.slice(1), { admin: BOB, keys: BOB_KEYS, version: list.version + 1000 });
+	await change(bob, byBob, list.version);
+	const admins = signedAdmins([], { version: list.admins.version + 1 });
+	const last = signedList(PLAYERS, { version: byBob.version + 1, admins });
+	assert.equal((await change(owner, last, byBob.version)).refused, undefined);
+	bob.inbox.length = 0;
+	const answer = await login(url, BOB, 'Bob', { list: { ...byBob, admins: list.admins } });
+	assert.deepEqual([answer.access.allowed, answer.access.admin, answer.access.choices.games], [true, false, 'off']);
+
+	const restarted = await relay(t);
+	const early = await login(restarted, BOB, 'Bob', { list: { ...byBob, version: last.version + 5000, admins: list.admins } });
+	assert.equal(early.access.list, undefined, 'a changed list is no list');
+	const again = await login(restarted, BOB, 'Bob', { list: { ...signedList([], { admin: BOB, keys: BOB_KEYS, version: last.version + 5000 }), admins: list.admins } });
+	assert.equal(again.access.admin, true, 'nobody could tell the relay yet');
+	const alice = await login(restarted, ALICE, 'Alice', { list: last });
+	assert.deepEqual([alice.access.allowed, alice.access.list.version], [true, last.version], 'what Bob signed is gone, although it was newer');
+	assert.equal((await login(restarted, BOB, 'Bob')).access.admin, false);
+});
+
+test('a relay that forgot everything gets a list from another admin back from a friend', async (t) => {
+	const url = await relay(t);
+	const admins = signedAdmins(BOB_ADMIN);
+	const byBob = signedList(PLAYERS, { admin: BOB, keys: BOB_KEYS, admins });
+	const alone = await login(url, ALICE, 'Alice', { list: { ...byBob, admins: undefined } });
+	assert.equal(alone.access.allowed, null, 'nobody knows that Bob is an admin');
+	assert.equal((await login(url, ALICE, 'Alice', { list: byBob })).access.allowed, true);
+	assert.equal((await login(url, BOB, 'Bob')).access.admin, true);
+});
+
+test('two admins cannot undo what the other one did at the same moment', async (t) => {
+	const { owner, bob, list } = await withBobAsAdmin(t);
+	const first = signedList(PLAYERS.slice(0, 2), { version: list.version + 1 });
+	const second = signedList(PLAYERS.slice(1), { version: list.version + 2, admin: BOB, keys: BOB_KEYS });
+	assert.equal((await change(owner, first, list.version)).refused, undefined);
+	const answer = await change(bob, second, list.version);
+	assert.deepEqual([answer.refused, answer.list.version], [second.version, first.version]);
+});
+
+test('other admins can send commands and jump scares to friends, and only the owner can to admins', async (t) => {
+	const { owner, alice, bob } = await withBobAsAdmin(t);
+	const only = (one, type) => until(one, (message) => message.type === type);
+	bob.send({ type: 'command', ...COMMAND, admin: BOB, to: 'Alice' });
+	assert.equal((await only(alice, 'command')).admin, BOB);
+	alice.send({ type: 'ran', id: 5, result: 'ran' });
+	assert.deepEqual(await only(bob, 'ran'), { type: 'ran', id: 5, name: 'Alice', result: 'ran' });
+	bob.send({ type: 'scare', id: ALICE });
+	await only(alice, 'scare');
+	alice.send({ type: 'scared' });
+	assert.deepEqual(await only(bob, 'scared'), { type: 'scared', name: 'Alice' });
+	assert.deepEqual(owner.inbox, [], 'the answers go to who asked');
+
+	bob.send({ type: 'scare', id: BOSS });
+	bob.send({ type: 'command', ...COMMAND, admin: BOB, to: 'Boss' });
+	assert.equal((await only(bob, 'ran')).result, 'gone');
+	assert.deepEqual(owner.inbox, []);
+	owner.send({ type: 'command', ...COMMAND, to: 'Bob' });
+	assert.equal((await only(bob, 'command')).text, '/spawn');
+	owner.send({ type: 'scare', id: BOB });
+	await only(bob, 'scare');
+	assert.ok(!owner.access.waiting.some(({ id }) => id === BOB));
 });
