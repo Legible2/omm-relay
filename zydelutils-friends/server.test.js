@@ -319,6 +319,7 @@ const EXAMPLES = {
 };
 const MORE_EXAMPLES = [
 	['pings', { type: 'share', data: { kind: 'drawing', drawing: { all: [] } } }],
+	['friends', { type: 'share', data: { kind: 'logouts', logouts: {} } }],
 ];
 
 for (const real of [...Object.keys(EXAMPLES), 'map', 'leaderboard']) {
