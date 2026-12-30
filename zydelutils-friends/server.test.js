@@ -901,8 +901,8 @@ const from = (id, name, message) => ({ type: 'screen', from: id, name, ...messag
 test('an admin sees the screen of someone only after their yes, and until either of them stops it', async (t) => {
 	const { owner, alice, bob } = await withBobAsAdmin(t);
 	picture(alice, 'nobody asked');
-	bob.send({ type: 'screen', do: 'ask', id: ALICE });
-	assert.deepEqual(await seen(alice), from(BOB, 'Bob', { do: 'ask' }));
+	bob.send({ type: 'screen', do: 'ask', id: ALICE, text: 'say §4cheese\n' + 'x'.repeat(99) });
+	assert.deepEqual(await seen(alice), from(BOB, 'Bob', { do: 'ask', text: 'say 4cheese' + 'x'.repeat(49) }));
 	picture(alice, 'before the answer');
 	alice.send({ type: 'screen', do: 'hidden', id: BOB, why: 'away' });
 	alice.send({ type: 'screen', do: 'no', id: BOB });

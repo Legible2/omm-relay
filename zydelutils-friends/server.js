@@ -25,6 +25,7 @@ const HASH = /^[0-9a-f]{64}$/;
 const BUILD = /^[0-9a-f]{16}$/;
 const MAX_STRANGERS = 1000;
 const MAX_CHAT_LENGTH = 256;
+const MAX_WATCH_WORDS = 60;
 const MAX_PICTURE_BYTES = 300_000; // of a screen that an admin watches
 const MAX_WAITING_BYTES = 600_000; // for an admin whose connection is slower than the pictures
 const MAX_MESSAGE_BYTES = 1024 * 1024; // enough for an inventory full of shulker boxes
@@ -112,7 +113,8 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		if (member.viewing) tellViewed(member.viewing);
 	}
 
-	// Admins who see someone's screen. That player's own mod asks them first, and only after their yes do pictures go anywhere.
+	// Admins who see someone's screen. That player's own mod tells them first, and only
+	// after its yes do pictures go anywhere. It can also say no, because the player can switch this off.
 
 	function sendView(to, account, message) {
 		send(to, { type: 'screen', from: account.id, name: account.name, ...message });
@@ -148,7 +150,9 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 			const targets = [...accounts].filter(([, target]) => target.id === message.id && isAbove(account, target));
 			if (targets.length === 0) sendView(socket, { id: message.id }, { do: 'gone' });
 			else socket.asks = message.id;
-			for (const [other] of targets) sendView(other, account, { do: 'ask' });
+			// The admin's own words go on the sign, below the line that says who is watching.
+			const text = typeof message.text === 'string' && message.text.replace(/[\p{Cc}§]/gu, '').slice(0, MAX_WATCH_WORDS) || undefined;
+			for (const [other] of targets) sendView(other, account, { do: 'ask', text });
 		} else if (message.do === 'stop') {
 			stopViewing(socket);
 		} else if (message.do === 'yes') {
