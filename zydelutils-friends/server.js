@@ -18,12 +18,15 @@ const crypto = require('node:crypto');
 const { WebSocketServer, WebSocket } = require('ws');
 const { PARTS, readList, readAdmins, signedText, signedAdminsText, isSigned } = require('./list.js');
 
+const REASON = /^[a-z]{1,12}$/;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const NAME = /^[^\s\p{C}§]{1,32}$/u;
 const HASH = /^[0-9a-f]{64}$/;
 const BUILD = /^[0-9a-f]{16}$/;
 const MAX_STRANGERS = 1000;
 const MAX_CHAT_LENGTH = 256;
+const MAX_PICTURE_BYTES = 300_000; // of a screen that an admin watches
+const MAX_WAITING_BYTES = 600_000; // for an admin whose connection is slower than the pictures
 const MAX_MESSAGE_BYTES = 1024 * 1024; // enough for an inventory full of shulker boxes
 const MAX_COORDINATE = 30_000_000;
 const RALLY_PAUSE_MS = 2000;
@@ -78,10 +81,16 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		socket.on('error', () => socket.terminate());
 		socket.on('close', () => {
 			remember(socket);
+			stopViewing(socket);
+			stopShowing(socket, 'gone');
 			if (accounts.delete(socket)) tellAdmin();
 			leave(socket);
 		});
-		socket.on('message', (data) => {
+		socket.on('message', (data, isBinary) => {
+			if (isBinary) {
+				showPicture(socket, data);
+				return;
+			}
 			let message;
 			try {
 				message = JSON.parse(data);
@@ -101,6 +110,74 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 		members.delete(socket);
 		sendFriendLists();
 		if (member.viewing) tellViewed(member.viewing);
+	}
+
+	// Admins who see someone's screen. That player's own mod asks them first, and only after their yes do pictures go anywhere.
+
+	function sendView(to, account, message) {
+		send(to, { type: 'screen', from: account.id, name: account.name, ...message });
+	}
+
+	/** The admin of this connection doesn't ask or watch anymore. */
+	function stopViewing(socket) {
+		for (const [other, target] of accounts) {
+			if (socket.sees === other || socket.asks === target.id) sendView(other, accounts.get(socket), { do: 'stop' });
+		}
+		socket.sees = socket.asks = undefined;
+	}
+
+	/** Everyone who asked this player, or sees this screen, is told that it is over. */
+	function stopShowing(socket, what, why, admin) {
+		const account = accounts.get(socket);
+		if (!account) return;
+		const hasOther = [...accounts].some(([other, { id }]) => other !== socket && id === account.id);
+		for (const [viewer, { id }] of accounts) {
+			if (admin !== undefined && id !== admin) continue;
+			if (viewer.sees !== socket && (viewer.asks !== account.id || what === 'gone' && hasOther)) continue;
+			viewer.sees = viewer.asks = undefined;
+			sendView(viewer, account, { do: what, why });
+		}
+	}
+
+	function receiveView(socket, account, message) {
+		if (!matches(UUID, message.id)) return;
+		const why = matches(REASON, message.why) ? message.why : undefined;
+		if (message.do === 'ask') {
+			if (!isAdmin(account)) return;
+			stopViewing(socket);
+			const targets = [...accounts].filter(([, target]) => target.id === message.id && isAbove(account, target));
+			if (targets.length === 0) sendView(socket, { id: message.id }, { do: 'gone' });
+			else socket.asks = message.id;
+			for (const [other] of targets) sendView(other, account, { do: 'ask' });
+		} else if (message.do === 'stop') {
+			stopViewing(socket);
+		} else if (message.do === 'yes') {
+			for (const [viewer, { id }] of accounts) {
+				if (id !== message.id || viewer.asks !== account.id) continue;
+				viewer.asks = undefined;
+				viewer.sees = socket;
+				sendView(viewer, account, { do: 'yes' });
+			}
+		} else if (message.do === 'no') {
+			stopShowing(socket, 'no', why, message.id);
+		} else if (message.do === 'hidden') {
+			for (const viewer of accounts.keys()) {
+				if (viewer.sees === socket) sendView(viewer, account, { do: 'hidden', why });
+			}
+		}
+	}
+
+	function showPicture(socket, jpg) {
+		if (jpg.length > MAX_PICTURE_BYTES) return;
+		for (const [viewer, admin] of accounts) {
+			if (viewer.sees !== socket) continue;
+			if (!isAbove(admin, accounts.get(socket))) {
+				stopViewing(viewer); // not an admin anymore
+				sendView(viewer, accounts.get(socket), { do: 'no' });
+			} else if (viewer.readyState === WebSocket.OPEN && viewer.bufferedAmount < MAX_WAITING_BYTES) {
+				viewer.send(jpg, { binary: true });
+			}
+		}
 	}
 
 	// Who may use the mod
@@ -277,6 +354,10 @@ function startRelay({ passwordHash, adminHash, port, heartbeatMs = 15000, mojang
 				other.scare = account.id;
 				send(other, { type: 'scare' });
 			}
+			return;
+		}
+		if (message.type === 'screen') {
+			if (account) receiveView(socket, account, message);
 			return;
 		}
 		if (message.type === 'scared') {

@@ -68,8 +68,8 @@ async function connect(url, options) {
 	const socket = dial(url, PASSWORD, options);
 	const inbox = [];
 	const waiting = [];
-	socket.on('message', (data) => {
-		const message = JSON.parse(data);
+	socket.on('message', (data, isBinary) => {
+		const message = isBinary ? { type: 'picture', data: data.toString() } : JSON.parse(data);
 		if (socket.quiet && message.type === 'access') return;
 		if (waiting.length) waiting.shift()(message);
 		else inbox.push(message);
@@ -890,4 +890,92 @@ test('other admins can send commands and jump scares to friends, and only the ow
 	owner.send({ type: 'scare', id: BOB });
 	await only(bob, 'scare');
 	assert.ok(!owner.access.waiting.some(({ id }) => id === BOB));
+});
+
+// Seeing someone's screen
+
+const seen = (one) => until(one, ({ type }) => type === 'screen' || type === 'picture');
+const picture = (one, text) => one.socket.send(Buffer.from(text), { binary: true });
+const from = (id, name, message) => ({ type: 'screen', from: id, name, ...message });
+
+test('an admin sees the screen of someone only after their yes, and until either of them stops it', async (t) => {
+	const { owner, alice, bob } = await withBobAsAdmin(t);
+	picture(alice, 'nobody asked');
+	bob.send({ type: 'screen', do: 'ask', id: ALICE });
+	assert.deepEqual(await seen(alice), from(BOB, 'Bob', { do: 'ask' }));
+	picture(alice, 'before the answer');
+	alice.send({ type: 'screen', do: 'hidden', id: BOB, why: 'away' });
+	alice.send({ type: 'screen', do: 'no', id: BOB });
+	assert.deepEqual(await seen(bob), from(ALICE, 'Alice', { do: 'no' }));
+	alice.send({ type: 'screen', do: 'yes', id: BOB }); // too late, he has to ask again
+	picture(alice, 'after a no');
+
+	bob.send({ type: 'screen', do: 'ask', id: ALICE });
+	await seen(alice);
+	alice.send({ type: 'screen', do: 'yes', id: BOB });
+	assert.deepEqual(await seen(bob), from(ALICE, 'Alice', { do: 'yes' }));
+	picture(alice, 'one');
+	assert.deepEqual(await seen(bob), { type: 'picture', data: 'one' });
+	alice.send({ type: 'screen', do: 'hidden', id: BOB, why: 'private' });
+	assert.deepEqual(await seen(bob), from(ALICE, 'Alice', { do: 'hidden', why: 'private' }));
+	picture(alice, 'x'.repeat(300_001));
+	picture(alice, 'two');
+	assert.deepEqual(await seen(bob), { type: 'picture', data: 'two' });
+	bob.send({ type: 'screen', do: 'stop', id: ALICE });
+	assert.deepEqual(await seen(alice), from(BOB, 'Bob', { do: 'stop' }));
+	picture(alice, 'after the stop');
+	bob.send({ type: 'screen', do: 'ask', id: ALICE });
+	await seen(alice);
+	alice.send({ type: 'screen', do: 'no', id: BOB, why: 'late' });
+	assert.deepEqual(await seen(bob), from(ALICE, 'Alice', { do: 'no', why: 'late' }), 'and no picture before that');
+	assert.deepEqual(owner.inbox, [], 'nobody else gets any of it');
+});
+
+test('nobody can ask to see the screen of an admin above them, and friends can not ask at all', async (t) => {
+	const { owner, alice, bob } = await withBobAsAdmin(t);
+	alice.send({ type: 'screen', do: 'ask', id: BOB });
+	bob.send({ type: 'screen', do: 'ask', id: BOSS });
+	assert.deepEqual(await seen(bob), { type: 'screen', from: BOSS, do: 'gone' });
+	assert.deepEqual(owner.inbox, []);
+	owner.send({ type: 'screen', do: 'ask', id: BOB });
+	assert.deepEqual(await seen(bob), from(BOSS, 'Boss', { do: 'ask' }), 'the ask of Alice went nowhere');
+	owner.send({ type: 'screen', do: 'ask', id: 'nonsense' });
+	owner.send({ type: 'screen', do: 'ask', id: DAVE });
+	assert.deepEqual(await seen(bob), from(BOSS, 'Boss', { do: 'stop' }), 'asking someone else ends it');
+	assert.deepEqual(await seen(owner), { type: 'screen', from: DAVE, do: 'gone' });
+});
+
+test('someone who is not whitelisted is asked too', async (t) => {
+	const { url } = await withBobAsAdmin(t);
+	const dave = await login(url, DAVE, 'Dave');
+	const bob = await login(url, BOB, 'Bob');
+	bob.send({ type: 'screen', do: 'ask', id: DAVE });
+	assert.deepEqual(await seen(dave), from(BOB, 'Bob', { do: 'ask' }));
+	dave.send({ type: 'screen', do: 'yes', id: BOB });
+	await seen(bob);
+	picture(dave, 'one');
+	assert.deepEqual(await seen(bob), { type: 'picture', data: 'one' });
+});
+
+test('watching ends for both when one of them leaves, and for an admin who is none anymore', async (t) => {
+	const { url, owner, alice, bob, list } = await withBobAsAdmin(t);
+	const watch = async (admin, id, name, player) => {
+		admin.send({ type: 'screen', do: 'ask', id });
+		await seen(player);
+		player.send({ type: 'screen', do: 'yes', id: admin === bob ? BOB : BOSS });
+		await seen(admin);
+	};
+	await watch(bob, ALICE, 'Alice', alice);
+	alice.socket.close();
+	assert.deepEqual(await seen(bob), from(ALICE, 'Alice', { do: 'gone' }));
+	const again = await login(url, ALICE, 'Alice');
+	await watch(bob, ALICE, 'Alice', again);
+	const none = signedList(list.players, { admins: signedAdmins([], { version: Date.now() + 5000 }), version: Date.now() + 5000 });
+	await change(owner, none, list.version);
+	picture(again, 'one');
+	assert.deepEqual(await seen(bob), from(ALICE, 'Alice', { do: 'no' }));
+	assert.deepEqual(await seen(again), from(BOB, 'Bob', { do: 'stop' }));
+	await watch(owner, ALICE, 'Alice', again);
+	owner.socket.close();
+	assert.deepEqual(await seen(again), from(BOSS, 'Boss', { do: 'stop' }));
 });
